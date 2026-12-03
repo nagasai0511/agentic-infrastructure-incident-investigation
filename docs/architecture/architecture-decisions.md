@@ -1,0 +1,65 @@
+# Architecture Decision Records
+
+## ADR-001: Kubernetes Platform
+
+**Decision:** Use K3s hosted on Ubuntu VM for the initial POC.
+
+**Status:** Accepted
+
+**Reason:** Lightweight Kubernetes environment suitable for incident simulation and development.
+
+## ADR-002: Agent Deployment
+
+**Decision:** Host the Agentic AI application on a separate Ubuntu VM.
+
+**Status:** Accepted
+
+**Reason:** Separates the application from the Kubernetes cluster and allows private API connectivity.
+
+## ADR-003: Agent Orchestration
+
+**Decision:** Use one central LangGraph workflow.
+
+**Status:** Accepted
+
+**Reason:** Provides controlled orchestration, shared state and iterative evidence collection without introducing unnecessary multiple agents.
+
+## ADR-004: Kubernetes Integration
+
+**Decision:** Use the official Kubernetes Python client.
+
+**Status:** Accepted
+
+**Reason:** Provides programmatic access to Kubernetes resources and supports structured evidence collection.
+
+## ADR-005: Kubernetes Security
+
+**Decision:** Use a dedicated read-only ServiceAccount with restricted namespace-level RBAC.
+
+**Status:** Accepted
+
+**Reason:** Limits access to the minimum permissions required for investigation.
+
+## ADR-006: Knowledge Retrieval
+
+**Decision:** Implement RAG for troubleshooting knowledge.
+
+**Status:** Accepted
+
+**Reason:** Allows the agent to combine live infrastructure evidence with relevant operational guidance.
+
+## ADR-007: Vector Database
+
+**Decision:** Cosmos DB is the proposed vector database.
+
+**Status:** Proposed
+
+**Open items:** Confirm Cosmos DB API, deployment model, embedding compatibility and local development approach before implementation.
+
+## ADR-008: Remediation
+
+**Decision:** Keep the initial POC read-only.
+
+**Status:** Accepted
+
+**Reason:** Recommendations will be reviewed and executed manually by engineers. Autonomous remediation is outside the initial scope.
