@@ -26,6 +26,7 @@ The POC must also be tested against missing evidence, contradictory evidence, un
 
 - Language: Python 3
 - Agent orchestration: LangGraph
+- LLM provider: AWS Bedrock (exclusive for model-backed agent calls)
 - Kubernetes integration: Official Kubernetes Python client
 - Container platform: K3s on Ubuntu
 - Sample application: Google Online Boutique

@@ -19,11 +19,11 @@ The application uses a central LangGraph workflow to coordinate Kubernetes evide
 
 1. API receives an investigation request.
 2. LangGraph initializes investigation state.
-3. The orchestrator determines the evidence required.
+3. The Bedrock-backed planner determines the evidence required.
 4. Registered Kubernetes tools retrieve live evidence.
 5. Tool responses are validated against the evidence contract.
 6. RAG retrieves relevant troubleshooting knowledge.
-7. The orchestrator correlates live evidence with retrieved knowledge.
+7. The Bedrock-backed analyst correlates live evidence with retrieved knowledge.
 8. Additional evidence is collected if required.
 9. The investigation result is generated.
 10. API returns the structured result.
@@ -45,6 +45,8 @@ All tools must return the common evidence response structure.
 - The API layer must not contain investigation logic.
 - The LLM must not directly access the Kubernetes API.
 - Tool execution must be restricted to approved operations.
+- AWS Bedrock receives bounded, secret-redacted investigation context; tools
+  remain exclusively in the registered tool layer.
 
 ## 6. Integration Principle
 

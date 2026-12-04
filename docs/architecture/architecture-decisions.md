@@ -68,3 +68,18 @@ and embedding compatibility before any future migration.
 **Status:** Accepted
 
 **Reason:** Recommendations will be reviewed and executed manually by engineers. Autonomous remediation is outside the initial scope.
+
+
+## ADR-009: LLM Provider
+
+**Decision:** Use AWS Bedrock as the exclusive LLM provider for the agent.
+
+**Status:** Accepted
+
+**Reason:** Provides a managed model endpoint through the Bedrock Converse API.
+The application supports Bedrock API keys and the standard AWS credential
+provider chain. It does not fall back to another provider.
+
+**Security:** Request content is sent to AWS Bedrock. Inputs are bounded and
+secret-like values are redacted; review the applicable data-handling and model
+retention settings before sending incident data.

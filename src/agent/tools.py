@@ -47,7 +47,18 @@ class ToolRegistry:
         self._namespace = approved_namespace
         self._max_log_lines = max_log_lines
 
-    def invoke(self, call: ToolCall) -> EvidenceResponse:
+    @property
+    def approved_namespace(self) -> str:
+        return self._namespace
+
+    @property
+    def registered_tools(self) -> dict[str, tuple[str, ...]]:
+        return {
+            name: tuple(sorted(_ARGUMENTS[name]))
+            for name in sorted(self._tools)
+        }
+
+    def validate_call(self, call: ToolCall) -> Resource:
         arguments = call.arguments
         if set(arguments) != _ARGUMENTS[call.tool_name]:
             raise ValueError(f"Invalid arguments for {call.tool_name}")
@@ -81,11 +92,15 @@ class ToolRegistry:
         if call.tool_name not in self._tools:
             raise ValueError(f"Tool not registered: {call.tool_name}")
 
-        resource = Resource(
+        return Resource(
             kind="Deployment" if resource_key == "deployment_name" else "Pod",
             namespace=self._namespace,
             name=name,
         )
+
+    def invoke(self, call: ToolCall) -> EvidenceResponse:
+        resource = self.validate_call(call)
+        arguments = call.arguments
         try:
             response = self._tools[call.tool_name](**arguments)
         except (ToolExecutionError, TimeoutError) as exc:
