@@ -1,0 +1,67 @@
+# CrashLoopBackOff Troubleshooting Guide
+
+**Document ID:** k8s-crashloopbackoff-v1 | **Issue type:** CrashLoopBackOff | **Version:** 1.0
+
+## 1. Issue overview
+CrashLoopBackOff means a container has repeatedly terminated and Kubernetes is delaying subsequent restart attempts. It is a waiting/back-off condition, not the underlying root cause.
+
+Symptoms can include increasing restart count, intermittent or unavailable application service, and container waiting reason displayed as CrashLoopBackOff.
+
+## 2. Possible causes
+- Application exits during startup due to an exception or invalid configuration.
+- Required environment variable or mounted configuration is missing or invalid.
+- Application cannot connect to a required dependency.
+- Startup command, arguments or entrypoint are incorrect.
+- Liveness probe repeatedly fails and causes restarts.
+- Container is terminated due to memory pressure.
+- Required volume/file is unavailable or permissions are incorrect.
+
+## 3. Identification
+Inspect pod conditions, container state, restartCount, waiting reason, last termination reason, exit code, termination message, current and previous logs, and recent events.
+
+## 4. Investigation steps
+1. Identify namespace, pod and affected container.
+2. Read pod details and container state, including restart count and last termination state.
+3. Retrieve current logs and previous container logs, if available.
+4. Retrieve pod and namespace events.
+5. Inspect owning Deployment/ReplicaSet and container settings.
+6. Review startup, liveness and readiness probe configuration.
+7. If termination suggests memory pressure, follow the OOMKilled guide and retrieve metrics if available.
+
+## 5. Read-only commands
+```bash
+kubectl get pods -n <namespace> -o wide
+kubectl describe pod <pod-name> -n <namespace>
+kubectl logs <pod-name> -n <namespace> -c <container-name>
+kubectl logs <pod-name> -n <namespace> -c <container-name> --previous
+kubectl get events -n <namespace> --sort-by=.lastTimestamp
+kubectl get deployment <deployment-name> -n <namespace> -o yaml
+```
+
+## 6. Evidence interpretation
+| Evidence | Possible meaning | Verify |
+|---|---|---|
+| Previous logs show unhandled exception | Application startup/runtime failure | Exception and application configuration |
+| Non-zero exit code | Process exited unsuccessfully | Logs and application exit semantics |
+| OOMKilled termination reason | Memory exhaustion | Memory limit, usage metrics and application behaviour |
+| Liveness probe failures | Probe may be restarting unhealthy container | Probe path, port, timing and startup duration |
+| Missing file/configuration error | Configuration or mount issue | Config/volume references; do not read Secret values |
+| Connection refused/timeout | Dependency or network issue | Dependency health and network path |
+
+Do not treat a single symptom as definitive without corroborating evidence.
+
+## 7. Root-cause mapping
+- Application exception plus matching previous logs: probable application failure.
+- OOMKilled plus memory-limit evidence: probable memory-related termination.
+- Repeated liveness failures plus matching probe configuration: probable probe-related restart.
+- Missing configuration error plus incorrect reference: probable configuration issue.
+- Dependency connection errors: possible dependency/connectivity issue requiring verification.
+
+## 8. Recommended actions
+Depending on evidence, ask the application owner to review the exception, validate configuration references, review probe settings, investigate memory behaviour, or verify dependency connectivity. Do not automatically restart, patch or scale workloads in the initial POC.
+
+## 9. Validation
+After an authorised change, confirm the pod becomes Ready, restart count stops increasing, recent logs/events are healthy and the application endpoint works.
+
+## 10. Escalation
+Provide namespace, pod, container, timestamps, restart count, termination reason, relevant event messages and sanitised log excerpts.

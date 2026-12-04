@@ -23,6 +23,10 @@ kubeconfig.*
 *.log
 tmp/
 temp/
+tests/
+
+# Local RAG database
+src/rag/db/
 
 # OS
 .DS_Store

@@ -1,0 +1,64 @@
+# ImagePullBackOff Troubleshooting Guide
+
+**Document ID:** k8s-imagepullbackoff-v1 | **Issue type:** ImagePullBackOff | **Version:** 1.0
+
+## 1. Issue overview
+ImagePullBackOff means Kubernetes could not pull a container image and is delaying further pull attempts. The underlying reason should be taken from container status and pod events.
+
+## 2. Possible causes
+- Incorrect image repository, name or tag.
+- Image/tag does not exist.
+- Registry authentication or authorisation failure.
+- Incorrect or missing imagePullSecrets reference.
+- Registry DNS, network, firewall or connectivity issue.
+- Registry rate limiting or temporary service issue.
+- Image platform/architecture mismatch.
+
+## 3. Identification
+Inspect the exact container image reference, imagePullPolicy, waiting reason/message, pod events and imagePullSecrets references (names only; never retrieve Secret values).
+
+## 4. Investigation steps
+1. Identify namespace, pod, container and exact image reference.
+2. Inspect container waiting reason/message.
+3. Retrieve recent pod events and capture the exact registry error.
+4. Inspect workload image reference and pull policy.
+5. Check whether referenced imagePullSecrets object names exist in the namespace, without reading their data.
+6. Determine whether registry is reachable from the cluster.
+7. Ask registry owner to verify image/tag existence and pull access through approved process.
+8. Distinguish authentication, missing image/tag, DNS, timeout and rate-limit errors.
+
+## 5. Read-only commands
+```bash
+kubectl describe pod <pod-name> -n <namespace>
+kubectl get pod <pod-name> -n <namespace> -o jsonpath='{.spec.containers[*].image}'
+kubectl get pod <pod-name> -n <namespace> -o jsonpath='{.spec.imagePullSecrets[*].name}'
+kubectl get secrets -n <namespace>
+kubectl get events -n <namespace> --sort-by=.lastTimestamp
+kubectl get deployment <deployment-name> -n <namespace> -o yaml
+```
+The `kubectl get secrets` command lists object names only. Do not run commands that output Secret YAML/data.
+
+## 6. Evidence interpretation
+| Event/error | Possible meaning | Next verification |
+|---|---|---|
+| manifest unknown / not found | Image or tag may not exist | Verify repository, name and tag with registry owner |
+| unauthorized / denied | Authentication or authorisation issue | Verify identity and pull permissions |
+| FailedToRetrieveImagePullSecret | Referenced pull Secret unavailable | Verify object name and namespace; do not expose data |
+| DNS lookup failure | Registry name may not resolve | Check cluster DNS and network |
+| timeout | Registry endpoint may be unreachable | Check network path, firewall and registry health |
+| rate limit response | Registry may be throttling pulls | Check registry policy and limits |
+
+## 7. Root-cause mapping
+- Confirmed missing tag plus manifest-unknown event: probable incorrect/nonexistent image reference.
+- Authentication error plus verified missing pull permission: probable registry access issue.
+- Missing referenced pull Secret plus matching event: probable pull-secret reference issue.
+- DNS/timeout event plus connectivity evidence: probable network issue.
+
+## 8. Recommended actions
+Correct image references only after confirming intended image/tag. Ask registry owner to validate permissions for authentication errors. Correct pull-secret references through approved credential management. Engage network/platform teams for connectivity issues. Never print or send credentials or Secret values to the LLM.
+
+## 9. Validation
+Confirm image pulls, container starts and becomes Ready, no new pull errors appear, and Deployment reaches expected available replicas.
+
+## 10. Escalation
+Provide image reference, namespace, pod, timestamp and sanitised event message. Do not attach credentials or Secret contents.

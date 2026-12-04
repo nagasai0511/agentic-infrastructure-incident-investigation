@@ -30,7 +30,7 @@ The POC must also be tested against missing evidence, contradictory evidence, un
 - Container platform: K3s on Ubuntu
 - Sample application: Google Online Boutique
 - RAG: Document ingestion, chunking, embeddings and retrieval
-- Vector database: Cosmos DB (implementation details to be confirmed)
+- Vector database: local ChromaDB for the POC; Cosmos DB deferred
 - API: FastAPI
 - UI: To be decided
 
