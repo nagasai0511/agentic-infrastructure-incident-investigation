@@ -56,3 +56,9 @@ untrusted data, while injected Python callables are trusted application code.
 The registry restricts graph-selected tool calls; it is not a sandbox for
 arbitrary Python callbacks. Real model, tool, and retrieval integrations need
 contract agreement and integration testing before use.
+
+The local RAG module provides a `make_retriever` adapter for this callback
+interface. See `src/rag/README.md` for index setup and limitations. The adapter
+queries only the incident description and returns source metadata and cosine
+distance; the model-backed analyst and live Kubernetes integrations remain
+unimplemented.

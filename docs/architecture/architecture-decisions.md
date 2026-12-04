@@ -50,11 +50,16 @@
 
 ## ADR-007: Vector Database
 
-**Decision:** Cosmos DB is the proposed vector database.
+**Decision:** Use local persistent ChromaDB for the initial POC, with local
+`BAAI/bge-small-en-v1.5` embeddings.
 
-**Status:** Proposed
+**Status:** Accepted for the local POC
 
-**Open items:** Confirm Cosmos DB API, deployment model, embedding compatibility and local development approach before implementation.
+**Reason:** Supports development and testing without an external vector database
+or sending embedding inputs to a hosted embedding service.
+
+**Open items:** Cosmos DB remains deferred; confirm its API, deployment model
+and embedding compatibility before any future migration.
 
 ## ADR-008: Remediation
 

@@ -1,0 +1,67 @@
+# OOMKilled Troubleshooting Guide
+
+**Document ID:** k8s-oomkilled-v1 | **Issue type:** OOMKilled | **Version:** 1.0
+
+## 1. Issue overview
+OOMKilled is a container termination reason indicating the process was killed after memory exhaustion. This commonly occurs when a container exceeds its configured memory limit. OOMKilled is not the same as CrashLoopBackOff: OOMKilled describes a termination reason; CrashLoopBackOff describes a restart/back-off condition. A container can be OOMKilled and subsequently enter CrashLoopBackOff.
+
+## 2. Possible causes
+- Application memory consumption exceeds the container memory limit.
+- Memory leak or unbounded in-memory growth.
+- Sudden workload/request spike.
+- Large batch, cache or data-processing operation.
+- Memory limit configured too low for normal workload.
+- Multiple processes in the container consume more memory than expected.
+- Node-level memory pressure; inspect node conditions/events rather than assuming a container-limit issue.
+
+## 3. Identification
+Inspect last termination reason, exit code, restart count, memory request/limit, pod/node events, current metrics and historical monitoring data if configured.
+
+## 4. Investigation steps
+1. Identify pod, container and namespace.
+2. Verify last termination reason is OOMKilled.
+3. Inspect container memory request and limit.
+4. Retrieve events and timestamps.
+5. Retrieve current metrics if Metrics Server is available.
+6. Retrieve historical metrics from Prometheus/Azure Monitor or another configured source, if available.
+7. Compare usage with limits and workload timing.
+8. Review application logs/workload patterns for memory growth or spikes.
+9. Inspect node memory pressure and related events.
+
+## 5. Read-only commands
+```bash
+kubectl describe pod <pod-name> -n <namespace>
+kubectl get pod <pod-name> -n <namespace> -o jsonpath='{.status.containerStatuses[*].lastState.terminated}'
+kubectl get pod <pod-name> -n <namespace> -o yaml
+kubectl top pod <pod-name> -n <namespace> --containers
+kubectl top node
+kubectl get events -n <namespace> --sort-by=.lastTimestamp
+kubectl describe node <node-name>
+```
+`kubectl top` requires a working metrics pipeline, commonly Metrics Server. It provides current usage, not historical peak usage.
+
+## 6. Evidence interpretation
+| Evidence | Possible meaning | Verify |
+|---|---|---|
+| Last termination reason OOMKilled | Container killed due to memory exhaustion | Container limit, node conditions and timestamps |
+| Usage approaches configured limit | Workload may be reaching its limit | Historical usage and workload pattern |
+| Sudden memory spike | Batch/request spike or abnormal allocation | Application logs and workload timing |
+| Gradual memory growth | Possible leak or unbounded cache | Application profiling/telemetry |
+| Node memory pressure | Node-level pressure may contribute | Node capacity, other workloads and events |
+
+Do not recommend increasing memory limits solely because OOMKilled is present.
+
+## 7. Root-cause mapping
+- OOMKilled plus usage near limit and stable node: probable container memory-limit exhaustion.
+- OOMKilled plus gradual memory growth: possible application memory leak; application-level confirmation required.
+- OOMKilled plus workload spike: possible capacity mismatch during peak load.
+- Node memory pressure plus multiple affected pods: possible node-level memory pressure.
+
+## 8. Recommended actions
+Review application memory behaviour, compare requests/limits with measured demand, review batch size/concurrency/cache behaviour, and consider limit changes only after capacity and workload review. The initial POC must not patch resource limits or restart workloads automatically.
+
+## 9. Validation
+After an authorised change, confirm the container remains running, restart count stops increasing, memory is monitored over representative workload, and no new OOMKilled events occur.
+
+## 10. Escalation
+Escalate when memory history is unavailable, node is under pressure, multiple workloads are affected or application profiling is required.

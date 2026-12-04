@@ -12,7 +12,7 @@ Kubernetes incident investigation using K3s on Ubuntu and Google Online Boutique
 - LangGraph
 - Kubernetes Python Client
 - RAG
-- Cosmos DB (proposed)
+- ChromaDB (local POC; Cosmos DB deferred)
 - FastAPI
 
 ## Project Guidance

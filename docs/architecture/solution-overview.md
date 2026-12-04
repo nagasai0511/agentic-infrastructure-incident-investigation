@@ -16,7 +16,7 @@ The initial POC focuses on Kubernetes incidents running on K3s hosted on Ubuntu 
 | Kubernetes Integration | Python Kubernetes Client |
 | Agent Orchestration | LangGraph |
 | Knowledge Retrieval | RAG |
-| Vector Database | Cosmos DB - proposed |
+| Vector Database | Local ChromaDB for the POC; Cosmos DB deferred |
 | API Layer | FastAPI |
 
 The Agent VM connects to the Kubernetes API privately using a dedicated read-only ServiceAccount.

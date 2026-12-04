@@ -1,0 +1,70 @@
+# Deployment Failure Troubleshooting Guide
+
+**Document ID:** k8s-deployment-failure-v1 | **Issue type:** DeploymentFailure | **Version:** 1.0
+
+## 1. Issue overview
+A Deployment failure occurs when Kubernetes cannot achieve the desired state within the expected time, or its Pods fail to become available. A Deployment may have unavailable replicas, stalled rollout progress or Pods that fail to start/become Ready. Deployment status is a summary; investigate its ReplicaSets, Pods, events and container evidence.
+
+## 2. Possible causes
+- Invalid or unavailable container image.
+- Application startup failure.
+- Readiness/liveness probe failures.
+- Insufficient cluster resources.
+- Invalid Deployment configuration.
+- Incorrect environment/configuration references.
+- Volume mount or storage problems.
+- Scheduling constraints.
+- Rolling update settings or unavailable capacity.
+
+## 3. Identification
+Inspect desired, updated, ready and available replica counts; Deployment conditions and rollout status; ReplicaSet status/events; Pods; container states/logs/events; image, probes, resource settings and volume references.
+
+## 4. Investigation steps
+1. Identify Deployment, namespace and expected replicas.
+2. Inspect Deployment conditions and replica counts.
+3. Check rollout status and recent rollout events.
+4. Identify the ReplicaSet for the current revision.
+5. Inspect Pods owned by that ReplicaSet.
+6. Investigate affected Pods using the relevant CrashLoopBackOff, ImagePullBackOff, OOMKilled or Pending guide.
+7. Review probes, resource settings, image reference and volume configuration.
+8. Compare desired and observed state and identify what prevents availability.
+
+## 5. Read-only commands
+```bash
+kubectl get deployments -n <namespace>
+kubectl describe deployment <deployment-name> -n <namespace>
+kubectl rollout status deployment/<deployment-name> -n <namespace>
+kubectl rollout history deployment/<deployment-name> -n <namespace>
+kubectl get replicasets -n <namespace>
+kubectl get pods -n <namespace> -o wide
+kubectl get events -n <namespace> --sort-by=.lastTimestamp
+kubectl get deployment <deployment-name> -n <namespace> -o yaml
+```
+
+## 6. Evidence interpretation
+| Evidence | Possible meaning | Next verification |
+|---|---|---|
+| Updated replicas below desired | New Pods not created or not progressing | ReplicaSet events and Pod status |
+| Available replicas below desired | Pods not Ready/available | Pod conditions, probes, logs and events |
+| ProgressDeadlineExceeded | Deployment did not progress within deadline | Underlying Pod/ReplicaSet failure |
+| Pods show ImagePullBackOff | Image retrieval issue | Follow ImagePullBackOff guide |
+| Pods show CrashLoopBackOff | Containers repeatedly terminate | Follow CrashLoopBackOff guide |
+| Pods remain Pending | Scheduling/storage/setup issue | Follow Pending Pod guide |
+| Readiness probe failures | Containers not passing readiness checks | Probe configuration and application health |
+
+## 7. Root-cause mapping
+Deployment failure is often a higher-level symptom. Map it to underlying Pod/container failure:
+- ImagePullBackOff in new Pods: probable image retrieval issue.
+- CrashLoopBackOff in new Pods: probable application/container startup issue.
+- Pending new Pods: probable scheduling or storage issue.
+- Probe failures: possible application health or probe configuration issue.
+- No new Pods/ReplicaSet: investigate Deployment configuration, admission or controller events.
+
+## 8. Recommended actions
+Identify and address the underlying Pod-level failure, validate intended image/configuration, review probe settings and resource requests, and consider rollback only through an authorised deployment process after confirming the target revision. The initial POC must not execute rollbacks, patches or updates.
+
+## 9. Validation
+Confirm updated/available replicas reach desired count, rollout completes, Pods are Ready, recent events are healthy and application service works.
+
+## 10. Escalation
+Provide Deployment name, namespace, revision, desired/updated/available replica counts, ReplicaSet and Pod names, relevant events and sanitised logs.

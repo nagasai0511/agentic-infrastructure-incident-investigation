@@ -1,0 +1,4 @@
+chromadb==1.5.9
+sentence-transformers==5.1.2
+--extra-index-url https://download.pytorch.org/whl/cpu
+torch==2.8.0+cpu

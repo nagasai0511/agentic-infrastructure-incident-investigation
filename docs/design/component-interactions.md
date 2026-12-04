@@ -51,3 +51,8 @@ All tools must return the common evidence response structure.
 Components must communicate through agreed interfaces and structured contracts.
 
 Any proposed changes to tool signatures, shared state or evidence response structures must be discussed before implementation.
+
+For the local POC, the RAG adapter maps Chroma passages to the agent's
+`KnowledgeDocument` shape. Document ID, issue type, version and cosine distance
+are retained in its metadata. Retrieved text is untrusted knowledge, not live
+evidence or authorization to execute commands.

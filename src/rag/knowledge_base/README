@@ -1,0 +1,47 @@
+# Kubernetes Incident Investigation Knowledge Base
+
+Purpose: reference material for the Agentic AI for Infrastructure Incident Investigation POC.
+
+Initial incident scope:
+1. CrashLoopBackOff
+2. ImagePullBackOff
+3. OOMKilled
+4. Pending Pods
+5. Deployment Failure
+
+## How to use this knowledge base
+- Treat these guides as investigation references, not proof of a root cause.
+- Retrieve the relevant guide, then collect live evidence using approved read-only Kubernetes tools.
+- Base conclusions on pod/container status, events, logs, deployment configuration and metrics where available.
+- State what is unknown or unavailable. Do not guess.
+- Never retrieve or expose Secret values, credentials, tokens or private keys.
+- The initial POC is read-only. An authorised engineer reviews and performs corrective actions.
+
+## Suggested ingestion metadata
+| Field | Example |
+|---|---|
+| document_id | k8s-crashloopbackoff-v1 |
+| title | CrashLoopBackOff Troubleshooting Guide |
+| issue_type | CrashLoopBackOff |
+| platform | Kubernetes |
+| scope | POC |
+| version | 1.0 |
+| content_type | troubleshooting_guide |
+
+Retain document_id, issue_type, section and version as chunk metadata.
+
+## Retrieval workflow
+1. Identify incident symptom and affected namespace/workload.
+2. Retrieve the matching guide using issue type and semantic/hybrid search.
+3. Use its checklist to select approved tools.
+4. Collect live Kubernetes evidence.
+5. Compare evidence with possible-cause patterns.
+6. Return findings, supporting evidence, limitations and recommended next checks.
+
+## Limitations
+- Kubernetes events are time-limited.
+- Container logs may be unavailable if the container never started or logs rotated.
+- Historical CPU/memory usage requires a monitoring source. Metrics Server generally provides current usage, not long-term history.
+- CrashLoopBackOff is a restart/back-off condition, not a root cause.
+- Pending can have several causes; inspect scheduler events and pod conditions.
+- ImagePullBackOff alone does not prove an authentication issue; inspect the exact event message.

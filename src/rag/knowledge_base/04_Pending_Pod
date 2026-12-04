@@ -1,0 +1,71 @@
+# Pending Pod Troubleshooting Guide
+
+**Document ID:** k8s-pending-pod-v1 | **Issue type:** Pending | **Version:** 1.0
+
+## 1. Issue overview
+A pod in Pending has been accepted by the Kubernetes API but has not yet been fully scheduled and/or its containers have not been set up to run. Establish the reason from pod conditions, scheduler events and node state. Pending can also reflect post-scheduling setup such as image pulling or volume mounting.
+
+## 2. Possible causes
+- Insufficient available CPU or memory on eligible nodes.
+- Node selector or affinity does not match nodes.
+- Node taints are not tolerated.
+- PersistentVolumeClaim is unbound or storage provisioning is delayed.
+- Namespace quota or LimitRange constraints.
+- Pod topology/spread constraints cannot be satisfied.
+- Nodes are unavailable, cordoned or unhealthy.
+- Image pull or volume setup is still in progress.
+
+## 3. Identification
+Inspect pod phase/conditions, PodScheduled reason/message, scheduler events, node readiness/allocatable resources/taints, pod requests and scheduling constraints, PVC status and namespace quota where relevant.
+
+## 4. Investigation steps
+1. Identify namespace and pod.
+2. Inspect pod conditions and PodScheduled status.
+3. Retrieve events and capture scheduler messages.
+4. Inspect CPU/memory requests and scheduling constraints.
+5. Review node readiness, taints, allocatable resources and workload placement.
+6. If storage is involved, inspect PVC/PV status and events.
+7. Check namespace quota/LimitRange if events point to quota constraints.
+8. Distinguish scheduling failure from post-scheduling image-pull or volume setup delays.
+
+## 5. Read-only commands
+```bash
+kubectl get pods -n <namespace> -o wide
+kubectl describe pod <pod-name> -n <namespace>
+kubectl get events -n <namespace> --sort-by=.lastTimestamp
+kubectl get nodes
+kubectl describe nodes
+kubectl get pod <pod-name> -n <namespace> -o yaml
+kubectl get pvc -n <namespace>
+kubectl describe pvc <pvc-name> -n <namespace>
+kubectl get resourcequota,limitrange -n <namespace>
+```
+
+## 6. Evidence interpretation
+| Evidence | Possible meaning | Next verification |
+|---|---|---|
+| Insufficient cpu | No eligible node has enough allocatable CPU for request | Node allocatable resources and existing requests |
+| Insufficient memory | No eligible node has enough allocatable memory | Node allocatable resources and existing requests |
+| Selector/affinity mismatch | No node matches scheduling constraints | Compare pod constraints with node labels |
+| Untolerated taint | Eligible node has a taint pod does not tolerate | Review taints and intended placement |
+| PVC pending/unbound | Required storage is not available/bound | PVC events, StorageClass and provisioner |
+| Quota exceeded | Namespace quota constraint | ResourceQuota usage and limits |
+| Node NotReady/cordoned | Node may not be eligible for scheduling | Node conditions and scheduling state |
+
+Use the scheduler's actual event message as the primary clue. Do not assume every Pending pod is caused by insufficient capacity.
+
+## 7. Root-cause mapping
+- FailedScheduling plus Insufficient cpu/memory: probable resource-capacity constraint.
+- No matching node labels: probable selector/affinity mismatch.
+- Untolerated taint in event: probable toleration mismatch.
+- PVC pending with storage events: probable storage binding/provisioning issue.
+- Quota-related event: probable namespace quota constraint.
+
+## 8. Recommended actions
+Review resource requests against capacity, scheduling constraints with platform owner, node health, storage provisioning and quota usage. Do not automatically lower requests, remove taints, change affinity or modify quotas.
+
+## 9. Validation
+After an authorised change, confirm PodScheduled=True, pod progresses beyond Pending, containers start and become Ready, and no new scheduling/setup errors appear.
+
+## 10. Escalation
+Provide pod conditions, scheduler events, resource requests, eligible node details and PVC status where applicable.
