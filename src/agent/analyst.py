@@ -19,6 +19,11 @@ _MAX_KNOWLEDGE_CHARS = 800
 _MAX_LOG_CHARS = 800
 _MAX_MESSAGE_CHARS = 400
 
+
+class _InvalidEvidencePointerError(InvalidBedrockResponseError):
+    """The assessment cited a JSON pointer absent from the supplied evidence."""
+
+
 _DIAGNOSTIC_MARKERS: tuple[tuple[re.Pattern[str], re.Pattern[str]], ...] = (
     (
         re.compile(r"\bcrash[\s-]?loop[\s-]?back[\s-]?off\b", re.IGNORECASE),
@@ -123,12 +128,37 @@ class BedrockAnalyst:
                 else None
             ),
         }
-        assessment = self._llm.invoke_json(
-            system_prompt=ANALYSIS_PROMPT,
-            payload=payload,
-            output_model=Assessment,
-        )
-        self._validate_evidence_support(assessment, evidence, knowledge)
+        try:
+            assessment = self._llm.invoke_json(
+                system_prompt=ANALYSIS_PROMPT,
+                payload=payload,
+                output_model=Assessment,
+            )
+            self._validate_evidence_support(assessment, evidence, knowledge)
+        except _InvalidEvidencePointerError:
+            correction_prompt = (
+                ANALYSIS_PROMPT
+                + "\nYour previous assessment cited an evidence JSON pointer that "
+                "does not exist. Re-read the supplied records and return a corrected "
+                "full assessment. Pointers are relative to the selected record's "
+                "inner evidence object. Use only keys and list indexes that are "
+                "present; do not guess paths. If no specific path fits, use a null "
+                "pointer to cite the whole evidence object, or omit the unsupported "
+                "finding. This is one correction attempt; preserve all evidence "
+                "limitations and do not invent facts."
+            )
+            assessment = self._llm.invoke_json(
+                system_prompt=correction_prompt,
+                payload=payload,
+                output_model=Assessment,
+            )
+            try:
+                self._validate_evidence_support(assessment, evidence, knowledge)
+            except _InvalidEvidencePointerError as exc:
+                raise InvalidBedrockResponseError(
+                    "Bedrock assessment JSON pointer remained invalid after one "
+                    "correction attempt."
+                ) from exc
         assessment = self._remap_references(
             assessment,
             evidence_count=len(evidence),
@@ -345,12 +375,12 @@ class BedrockAnalyst:
     @staticmethod
     def _resolve_pointer(value: Any, pointer: str) -> Any:
         if not pointer.startswith("/"):
-            raise InvalidBedrockResponseError(
+            raise _InvalidEvidencePointerError(
                 "Bedrock assessment contains an invalid evidence JSON pointer."
             )
         for raw_part in pointer[1:].split("/"):
             if re.search(r"~(?![01])", raw_part):
-                raise InvalidBedrockResponseError(
+                raise _InvalidEvidencePointerError(
                     "Bedrock assessment contains an invalid evidence JSON pointer."
                 )
             part = raw_part.replace("~1", "/").replace("~0", "~")
@@ -364,7 +394,7 @@ class BedrockAnalyst:
                     )
                 value = value[index]
             else:
-                raise InvalidBedrockResponseError(
+                raise _InvalidEvidencePointerError(
                     "Bedrock assessment JSON pointer does not identify supplied evidence."
                 )
         return value

@@ -223,8 +223,9 @@ class KubernetesTools:
         except ApiException as exc:
             code, message = _api_error_details(exc)
             _LOGGER.warning(
-                "Kubernetes API request failed",
-                extra={"tool_name": tool_name, "error_code": code},
+                "Kubernetes API request failed (tool=%s, error_code=%s)",
+                tool_name,
+                code,
             )
             return self._response(
                 tool_name,
@@ -235,8 +236,9 @@ class KubernetesTools:
         except (Urllib3HTTPError, OSError, TimeoutError) as exc:
             code, message = _network_error_details(exc)
             _LOGGER.warning(
-                "Kubernetes API request failed",
-                extra={"tool_name": tool_name, "error_code": code},
+                "Kubernetes API request failed (tool=%s, error_code=%s)",
+                tool_name,
+                code,
             )
             return self._response(
                 tool_name,
