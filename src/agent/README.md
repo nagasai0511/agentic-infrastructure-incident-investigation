@@ -60,8 +60,12 @@ explicitly rather than producing a successful assessment. No other LLM provider
 or automatic provider fallback is implemented.
 The required output JSON schema is included in the trusted system message;
 malformed output is rejected rather than silently repaired. An assessment with
-an invalid evidence JSON pointer receives one bounded correction attempt; it
-still fails explicitly if the corrected assessment does not validate.
+an invalid evidence JSON pointer, unsupported diagnostic claim, or
+insufficiently cited contradiction receives one bounded correction attempt.
+The model receives a bounded list of valid pointers for successful evidence
+records. If a corrected diagnosis or contradiction remains unsupported, it is
+omitted and the missing evidence is reported with low or insufficient
+confidence. Invalid pointers still fail explicitly.
 
 To send a minimal connectivity request (no incident or cluster data) to AWS:
 
@@ -109,6 +113,8 @@ incident description. The tests provide complete mock usage examples.
 
 The planner returns `ToolCall` objects; the registry validates the tool name,
 namespace, arguments, and response against the Kubernetes evidence contract.
+An invalid planner response receives one bounded correction attempt, and the
+registry revalidates every corrected call before any tool can execute.
 The retriever returns `KnowledgeDocument` objects; this is a provisional
 agent-facing shape that must be agreed with the RAG owner. The analyst returns
 an `Assessment` with references into the current evidence and knowledge lists.
@@ -136,6 +142,18 @@ callables are trusted application code.
 The registry restricts graph-selected tool calls; it is not a sandbox for
 arbitrary Python callbacks. Real model, tool, and retrieval integrations need
 contract agreement and integration testing before use.
+
+## Description-only intake
+
+The Streamlit composition root builds `BedrockIncidentIntake` through
+`build_bedrock_intake`. It validates a structured Bedrock classification,
+discovers bounded pod/deployment summaries in the approved namespace, and
+requires live evidence before accepting an automatic resource selection.
+Ambiguous results are returned for user clarification; the chosen resource is
+verified with an existing read-only evidence tool before `investigate` starts.
+The classification is passed to the existing graph as provisional context,
+not as evidence. Discovery and clarification do not add tools to the model's
+registered Kubernetes tool list.
 
 The local RAG module provides a `make_retriever` adapter for this callback
 interface. Its bounded query combines the incident description/category with

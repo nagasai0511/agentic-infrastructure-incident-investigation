@@ -6,7 +6,12 @@ from typing import Literal
 from langgraph.graph import END, START, StateGraph
 
 from . import nodes
-from .state import InvestigationResult, InvestigationState, Resource
+from .state import (
+    IncidentClassification,
+    InvestigationResult,
+    InvestigationState,
+    Resource,
+)
 from .tools import ToolRegistry
 
 
@@ -65,6 +70,7 @@ def investigate(
     *,
     incident_description: str,
     affected_resource: Resource | None = None,
+    incident_classification: IncidentClassification | None = None,
 ) -> InvestigationResult:
     if not incident_description.strip():
         raise ValueError("Incident description must not be empty")
@@ -82,6 +88,8 @@ def investigate(
         "errors": [],
         "result": None,
     }
+    if incident_classification is not None:
+        initial["incident_classification"] = incident_classification
     state = graph.invoke(initial, config={"recursion_limit": 200})
     result = state["result"]
     if result is None:

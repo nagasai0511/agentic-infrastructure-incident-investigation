@@ -13,23 +13,32 @@ from src.agent.state import (
     EvidenceResponse,
     ExecutionDetails,
     Finding,
+    IncidentClassification,
+    IncidentPreparation,
     InvestigationResult,
     KnowledgeDocument,
     Recommendation,
     Resource,
+    ResourceCandidate,
     ToolCall,
 )
 from src.agent.tools import ToolRegistry
-from src.ui.streamlit_app import (
-    INCIDENT_TYPES,
-    InvestigationRuntime,
-    run_investigation,
-    validate_inputs,
-)
+from src.ui.streamlit_app import InvestigationRuntime, run_investigation
 from src.tools.kubernetes.client import APPROVED_NAMESPACE
+from src.agent.intake import ResourceSelectionError
 
 APP_PATH = Path(__file__).resolve().parents[1] / "streamlit_app.py"
 NOW = datetime.now(timezone.utc)
+
+
+def app_main_for_test(runtime):
+    from src.ui.streamlit_app import main
+
+    main(runtime_factory=lambda: runtime)
+
+
+def main_app_for_runtime(runtime):
+    return AppTest.from_function(app_main_for_test, args=(runtime,))
 
 
 def build_mock_graph(planned_calls):
@@ -51,14 +60,20 @@ def build_mock_graph(planned_calls):
     )
 
     def planner(state):
-        planned_calls.append(state["incident_description"])
+        planned_calls.append(
+            (state["incident_description"], state.get("incident_classification"))
+        )
         if state["iterations"] == 0:
             return [
                 ToolCall(
                     tool_name="get_pod_details",
                     arguments={
                         "namespace": APPROVED_NAMESPACE,
-                        "pod_name": "checkout",
+                        "pod_name": (
+                            state["affected_resource"].name
+                            if state["affected_resource"]
+                            else "checkout"
+                        ),
                     },
                 )
             ]
@@ -94,6 +109,84 @@ def build_mock_graph(planned_calls):
         analyst=analyst,
         max_iterations=2,
         max_calls_per_iteration=2,
+    )
+
+
+def make_preparation(*, candidates=None, selected_resource=None, description=None):
+    candidates = candidates or []
+    return IncidentPreparation(
+        incident_description=description or "The frontend pod is restarting.",
+        classification=IncidentClassification(
+            incident_type="CrashLoopBackOff",
+            incident_type_confidence="high",
+            resource_kind="Pod",
+            resource_name=None,
+            resource_confidence="low",
+            rationale="The description reports repeated restarts.",
+        ),
+        candidates=candidates,
+        selected_resource=selected_resource,
+        suggested_candidate_ids=[item.candidate_id for item in candidates],
+        clarification_message="Select the affected resource.",
+    )
+
+
+class StubIntake:
+    def __init__(self, preparation):
+        self.preparation = preparation
+        self.verified = []
+        self.prepare_calls = 0
+
+    def prepare(self, description):
+        self.prepare_calls += 1
+        self.preparation = self.preparation.model_copy(
+            update={"incident_description": description}
+        )
+        return self.preparation
+
+    def verify_selection(
+        self,
+        preparation,
+        *,
+        candidate_id=None,
+        resource_kind=None,
+        resource_name=None,
+    ):
+        if candidate_id:
+            candidate = next(
+                (
+                    item
+                    for item in preparation.candidates
+                    if item.candidate_id == candidate_id
+                ),
+                None,
+            )
+            if candidate is None:
+                raise ResourceSelectionError("Select a resource from the discovered candidate list.")
+            resource = candidate.resource
+        else:
+            if resource_kind not in {"Pod", "Deployment"} or not resource_name:
+                raise ResourceSelectionError("Enter a valid Kubernetes resource name.")
+            resource = Resource(
+                kind=resource_kind,
+                namespace=APPROVED_NAMESPACE,
+                name=resource_name,
+            )
+        self.verified.append(resource)
+        return resource
+
+
+def make_runtime(*, preparation=None, planned_calls=None):
+    planned_calls = planned_calls if planned_calls is not None else []
+    graph = build_mock_graph(planned_calls)
+    intake = StubIntake(preparation or make_preparation())
+    return (
+        InvestigationRuntime(
+            graph=graph,
+            intake=intake,
+            allowed_namespace=APPROVED_NAMESPACE,
+        ),
+        planned_calls,
     )
 
 
@@ -150,7 +243,9 @@ def test_streamlit_application_loads():
 
     assert not app.exception
     assert app.title[0].value == "Agentic Infrastructure Incident Investigator"
-    assert [option for option in app.selectbox[1].options] == list(INCIDENT_TYPES)
+    assert [item.label for item in app.text_area] == ["Incident Description"]
+    assert not app.selectbox
+    assert [button.label for button in app.button] == ["Investigate"]
 
 
 def test_streamlit_entry_point_imports_from_outside_repository(tmp_path):
@@ -176,66 +271,153 @@ def test_missing_mandatory_input_is_rejected_without_backend_calls():
     app = AppTest.from_file(str(APP_PATH)).run()
     app.button[0].click().run()
 
-    assert any("valid Kubernetes" in element.value for element in app.error)
+    assert any("incident description" in element.value for element in app.error)
     assert not app.exception
 
 
 def test_valid_input_invokes_existing_langgraph_workflow():
-    planner_calls = []
-    graph = build_mock_graph(planner_calls)
-    runtime = InvestigationRuntime(graph=graph, allowed_namespace=APPROVED_NAMESPACE)
+    description = "The checkout pod is restarting."
+    classification = IncidentClassification(
+        incident_type="CrashLoopBackOff",
+        incident_type_confidence="high",
+        resource_kind="Pod",
+        resource_name=None,
+        resource_confidence="low",
+        rationale="The description reports repeated restarts.",
+    )
+    preparation = make_preparation(
+        description=description,
+        candidates=[
+            ResourceCandidate(
+                candidate_id="Pod/checkout",
+                resource=Resource(
+                    kind="Pod", namespace=APPROVED_NAMESPACE, name="checkout"
+                ),
+                evidence={"phase": "Running"},
+            )
+        ],
+        selected_resource=Resource(
+            kind="Pod", namespace=APPROVED_NAMESPACE, name="checkout"
+        ),
+    ).model_copy(update={"classification": classification})
+    runtime, planner_calls = make_runtime(preparation=preparation)
 
     result = run_investigation(
         runtime,
-        namespace=APPROVED_NAMESPACE,
-        pod_name="checkout",
-        description="The checkout pod is restarting.",
-        incident_type="CrashLoopBackOff",
+        preparation=preparation,
+        resource=preparation.selected_resource,
     )
 
     assert result.evidence[0].tool_name == "get_pod_details"
     assert result.evidence[0].resource.name == "checkout"
-    assert "Incident type: CrashLoopBackOff" in planner_calls[0]
+    assert planner_calls[0] == (description, classification)
 
 
-@pytest.mark.parametrize(
-    ("namespace", "pod_name", "description", "expected"),
-    [
-        ("default", "checkout", "Incident", "configured Kubernetes namespace"),
-        (APPROVED_NAMESPACE, "", "Incident", "valid Kubernetes"),
-        (APPROVED_NAMESPACE, "bad/name", "Incident", "valid Kubernetes"),
-        (APPROVED_NAMESPACE, "checkout", "  ", "incident description"),
-    ],
-)
-def test_invalid_user_input_is_rejected(
-    namespace, pod_name, description, expected
-):
-    error = validate_inputs(
-        namespace=namespace,
-        pod_name=pod_name,
+def test_ambiguous_resource_prompts_and_resumes_with_original_description():
+    description = "The frontend application is unavailable and its pod is restarting."
+    candidates = [
+        ResourceCandidate(
+            candidate_id="Pod/frontend-123",
+            resource=Resource(
+                kind="Pod", namespace=APPROVED_NAMESPACE, name="frontend-123"
+            ),
+            evidence={"phase": "Running", "containers": [{"restart_count": 2}]},
+        ),
+        ResourceCandidate(
+            candidate_id="Pod/frontend-456",
+            resource=Resource(
+                kind="Pod", namespace=APPROVED_NAMESPACE, name="frontend-456"
+            ),
+            evidence={"phase": "Running", "containers": [{"restart_count": 1}]},
+        ),
+    ]
+    preparation = make_preparation(
+        candidates=candidates,
         description=description,
-        incident_type="CrashLoopBackOff",
-        allowed_namespace=APPROVED_NAMESPACE,
     )
+    runtime, planner_calls = make_runtime(preparation=preparation)
+    app = main_app_for_runtime(runtime).run()
+    app.text_area[0].set_value(description)
+    app.button[0].click().run()
 
-    assert error is not None
-    assert expected in error
+    assert any("Resource clarification required" in item.value for item in app.subheader)
+    assert app.session_state["investigation_status"] == "awaiting_resource"
+    assert "Your original description is retained." in "\n".join(
+        item.value for item in app.caption
+    )
+    assert len(app.selectbox[0].options) == 3
+    app.button[0].click().run()
+    assert runtime.intake.prepare_calls == 1
+    assert app.text_area[0].value == description
+    app.selectbox[0].select(candidates[1].candidate_id)
+    app.button[1].click().run()
+
+    assert runtime.intake.verified == [candidates[1].resource]
+    assert planner_calls[0][0] == description
+    assert planner_calls[0][1].incident_type == "CrashLoopBackOff"
+    assert "latest_investigation" in app.session_state
+    assert app.session_state["investigation_status"] == "completed"
+    assert not app.exception
+
+
+def test_no_discovered_resources_offers_manual_resource_fallback():
+    preparation = make_preparation(candidates=[])
+    runtime, planner_calls = make_runtime(preparation=preparation)
+    app = main_app_for_runtime(runtime).run()
+    app.text_area[0].set_value("The frontend service is unavailable.")
+    app.button[0].click().run()
+
+    assert app.selectbox[0].value == ""
+    assert "Manual resource name" in [item.label for item in app.text_input]
+    app.selectbox[1].select("Pod")
+    app.text_input[0].set_value("frontend-manual")
+    app.button[1].click().run()
+
+    assert runtime.intake.verified == [
+        Resource(
+            kind="Pod",
+            namespace=APPROVED_NAMESPACE,
+            name="frontend-manual",
+        )
+    ]
+    assert planner_calls[0][0] == "The frontend service is unavailable."
+    assert "latest_investigation" in app.session_state
+    assert app.session_state["investigation_status"] == "completed"
+    assert not app.exception
+
+
+def test_clarification_verification_failure_is_shown_safely():
+    preparation = make_preparation(candidates=[])
+    runtime, _ = make_runtime(preparation=preparation)
+
+    def fail_verification(*_args, **_kwargs):
+        raise ResourceSelectionError("That resource was not found in online-boutique.")
+
+    runtime.intake.verify_selection = fail_verification
+    app = main_app_for_runtime(runtime).run()
+    app.text_area[0].set_value("The frontend service is unavailable.")
+    app.button[0].click().run()
+    app.selectbox[1].select("Pod")
+    app.text_input[0].set_value("missing-pod")
+    app.button[1].click().run()
+
+    assert any("not found in online-boutique" in item.value for item in app.error)
+    assert "latest_investigation" not in app.session_state
+    assert app.session_state["investigation_status"] == "awaiting_resource"
+    assert not app.exception
 
 
 def test_backend_namespace_mismatch_is_rejected_before_workflow_invocation():
-    graph = build_mock_graph([])
+    runtime, _ = make_runtime()
 
     def forbidden_investigator(*_args, **_kwargs):
         pytest.fail("Investigation must not run for an unauthorized namespace")
 
-    runtime = InvestigationRuntime(graph=graph, allowed_namespace=APPROVED_NAMESPACE)
     with pytest.raises(ValueError, match="configured Kubernetes namespace"):
         run_investigation(
             runtime,
-            namespace="default",
-            pod_name="checkout",
-            description="Incident",
-            incident_type="CrashLoopBackOff",
+            preparation=make_preparation(),
+            resource=Resource(kind="Pod", namespace="default", name="checkout"),
             investigator=forbidden_investigator,
         )
 
@@ -295,6 +477,31 @@ def test_backend_error_mapping_does_not_expose_exception_details():
 
     assert "Bedrock" in message
     assert "sensitive-secret-value" not in message
+
+
+def test_invalid_bedrock_response_shows_safe_validation_detail():
+    from src.agent.bedrock import InvalidBedrockResponseError
+    from src.ui.streamlit_app import _friendly_error
+
+    message = _friendly_error(
+        InvalidBedrockResponseError(
+            "Bedrock planner returned a repeated completed tool call."
+        )
+    )
+
+    assert "repeated completed tool call" in message
+
+
+def test_discovery_error_is_explained_without_exposing_api_details():
+    from src.tools.kubernetes import KubernetesDiscoveryError
+    from src.ui.streamlit_app import _friendly_error
+
+    message = _friendly_error(
+        KubernetesDiscoveryError("API_UNAVAILABLE", "password=private-value")
+    )
+
+    assert "Kubernetes resource discovery is unavailable" in message
+    assert "private-value" not in message
 
 
 def test_backend_exception_is_displayed_safely_in_the_ui(monkeypatch):

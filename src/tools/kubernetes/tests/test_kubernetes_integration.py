@@ -13,6 +13,7 @@ from src.agent.state import EvidenceResponse
 from src.tools.kubernetes import (
     KubernetesSettings,
     KubernetesTools,
+    discover_kubernetes_resources,
     get_kubernetes_api,
 )
 
@@ -52,6 +53,20 @@ def running_pod(cluster):
             if status.state and status.state.running:
                 return pod, status.name
     pytest.skip("No running pod with a running container exists in online-boutique.")
+
+
+def test_resource_discovery_live_is_namespace_scoped_and_bounded(cluster):
+    settings, api, _ = cluster
+
+    candidates = discover_kubernetes_resources(settings=settings, api=api)
+
+    assert candidates
+    assert len(candidates) <= 150
+    assert all(
+        candidate.resource.namespace == NAMESPACE
+        and candidate.resource.kind in {"Pod", "Deployment"}
+        for candidate in candidates
+    )
 
 
 def assert_evidence_contract(response, *, tool_name, kind, name):

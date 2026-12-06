@@ -1,0 +1,397 @@
+"""Structured incident classification and resource selection for intake."""
+
+from __future__ import annotations
+
+import re
+from collections.abc import Callable, Sequence
+
+from pydantic import BaseModel, ConfigDict, ValidationError
+
+from .bedrock import BedrockLLM, InvalidBedrockResponseError
+from .prompts import INCIDENT_CLASSIFICATION_PROMPT, RESOURCE_SELECTION_PROMPT
+from .state import (
+    Confidence,
+    IncidentType,
+    IncidentClassification,
+    IncidentPreparation,
+    Resource,
+    ResourceCandidate,
+    ResourceKind,
+    ResourceSelection,
+    EvidenceResponse,
+)
+
+_NAME = re.compile(r"^[a-z0-9](?:[-a-z0-9.]*[a-z0-9])?$")
+_LABEL = re.compile(r"^[a-z0-9](?:[-a-z0-9]*[a-z0-9])?$")
+_MAX_CANDIDATES_FOR_MODEL = 40
+
+
+class ClassificationResponse(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    incident_type: IncidentType
+    incident_type_confidence: Confidence
+    resource_kind: ResourceKind
+    resource_name: str | None
+    resource_confidence: Confidence
+    rationale: str
+
+
+class SelectionResponse(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    selected_candidate_id: str | None
+    candidate_ids: list[str]
+    confidence: Confidence
+    incident_type: IncidentType
+    incident_type_confidence: Confidence
+    rationale: str
+
+
+class ResourceSelectionError(ValueError):
+    """The selected resource is invalid, unauthorized, or no longer exists."""
+
+
+class BedrockIncidentIntake:
+    """Classify a user description and resolve a verified cluster resource."""
+
+    def __init__(
+        self,
+        llm: BedrockLLM,
+        *,
+        discoverer: Callable[[], Sequence[ResourceCandidate]],
+        verifier: Callable[[Resource], EvidenceResponse],
+        allowed_namespace: str,
+    ) -> None:
+        self._llm = llm
+        self._discoverer = discoverer
+        self._verifier = verifier
+        self._allowed_namespace = allowed_namespace
+
+    def prepare(self, description: str) -> IncidentPreparation:
+        if not isinstance(description, str) or not description.strip():
+            raise ValueError("Enter an incident description.")
+
+        classification = self._classify(description.strip())
+        candidates = [
+            ResourceCandidate.model_validate(item)
+            for item in self._discoverer()
+        ]
+        if any(
+            candidate.resource.namespace != self._allowed_namespace
+            for candidate in candidates
+        ):
+            raise ValueError("Resource discovery returned an unauthorized namespace.")
+        candidate_ids = [candidate.candidate_id for candidate in candidates]
+        if len(candidate_ids) != len(set(candidate_ids)):
+            raise ValueError("Resource discovery returned duplicate candidate IDs.")
+
+        if not candidates:
+            return IncidentPreparation(
+                incident_description=description.strip(),
+                classification=classification,
+                candidates=[],
+                selected_resource=None,
+                suggested_candidate_ids=[],
+                clarification_message=(
+                    "No resources were found in the approved namespace. "
+                    "Enter a pod or deployment name to verify."
+                ),
+            )
+
+        response = self._select_resource(description.strip(), classification, candidates)
+        candidate_by_id = {item.candidate_id: item for item in candidates}
+        returned_ids = [*response.candidate_ids]
+        if response.selected_candidate_id is not None:
+            returned_ids.append(response.selected_candidate_id)
+        if any(candidate_id not in candidate_by_id for candidate_id in returned_ids):
+            raise InvalidBedrockResponseError(
+                "Bedrock selected a resource outside the discovered candidate set."
+            )
+        if response.selected_candidate_id is not None and (
+            response.selected_candidate_id not in response.candidate_ids
+        ):
+            raise InvalidBedrockResponseError(
+                "Bedrock selection is not included in its candidate list."
+            )
+
+        selected = None
+        selected_candidate = None
+        if (
+            response.selected_candidate_id is not None
+            and response.confidence == "high"
+            and len(candidates) <= _MAX_CANDIDATES_FOR_MODEL
+        ):
+            candidate = candidate_by_id[response.selected_candidate_id]
+            if (
+                response.candidate_ids == [response.selected_candidate_id]
+                and self._has_relevant_evidence(
+                    candidate,
+                    classification.incident_type,
+                )
+            ):
+                selected_candidate = candidate
+                selected = candidate.resource
+        final_classification = classification
+        if (
+            classification.incident_type_confidence != "high"
+            and response.incident_type_confidence == "high"
+            and response.incident_type != "Unknown / Other"
+            and selected_candidate is not None
+            and self._has_relevant_evidence(
+                selected_candidate,
+                response.incident_type,
+            )
+        ):
+            final_classification = classification.model_copy(
+                update={
+                    "incident_type": response.incident_type,
+                    "incident_type_confidence": "high",
+                }
+            )
+        suggested = response.candidate_ids or candidate_ids
+        return IncidentPreparation(
+            incident_description=description.strip(),
+            classification=final_classification,
+            candidates=candidates,
+            selected_resource=selected,
+            suggested_candidate_ids=suggested,
+            clarification_message=(
+                None
+                if selected is not None
+                else "Live evidence does not uniquely confirm a resource. "
+                "Select the affected resource."
+            ),
+        )
+
+    @staticmethod
+    def _has_relevant_evidence(
+        candidate: ResourceCandidate,
+        incident_type: IncidentType,
+    ) -> bool:
+        evidence = candidate.evidence
+        if candidate.resource.kind == "Deployment":
+            desired = evidence.get("desired_replicas")
+            ready = evidence.get("ready_replicas")
+            available = evidence.get("available_replicas")
+            rollout_failed = any(
+                condition.get("reason") == "ProgressDeadlineExceeded"
+                or (
+                    condition.get("type") == "Available"
+                    and condition.get("status") == "False"
+                )
+                for condition in evidence.get("conditions", [])
+            )
+            unhealthy = rollout_failed or (
+                isinstance(desired, int)
+                and desired > 0
+                and (
+                    (isinstance(ready, int) and ready < desired)
+                    or (isinstance(available, int) and available < desired)
+                )
+            )
+            return incident_type in {"Deployment Failure", "Unknown / Other"} and unhealthy
+
+        phase = evidence.get("phase")
+        containers = evidence.get("containers", [])
+        if incident_type == "CrashLoopBackOff":
+            return any(
+                container.get("waiting_reason") == "CrashLoopBackOff"
+                or (
+                    isinstance(container.get("restart_count"), int)
+                    and container["restart_count"] > 0
+                )
+                for container in containers
+            )
+        if incident_type == "ImagePullBackOff":
+            return any(
+                container.get("waiting_reason") in {"ImagePullBackOff", "ErrImagePull"}
+                for container in containers
+            )
+        if incident_type == "OOMKilled":
+            return any(
+                container.get("termination_reason") == "OOMKilled"
+                for container in containers
+            )
+        if incident_type == "Pending Pod":
+            return phase == "Pending"
+        if incident_type == "Deployment Failure":
+            return any(
+                name
+                for name in evidence.get("matching_deployments", [])
+            ) and (
+                phase != "Running"
+                or any(
+                    isinstance(container.get("restart_count"), int)
+                    and container["restart_count"] > 0
+                    for container in containers
+                )
+            )
+        return (
+            phase not in {"Running", "Succeeded"}
+            or any(
+                container.get("waiting_reason")
+                or container.get("termination_reason")
+                or (
+                    isinstance(container.get("restart_count"), int)
+                    and container["restart_count"] > 0
+                )
+                for container in containers
+            )
+            or any(
+                condition.get("status") == "False"
+                for condition in evidence.get("conditions", [])
+            )
+        )
+
+    def verify_selection(
+        self,
+        preparation: IncidentPreparation,
+        *,
+        candidate_id: str | None = None,
+        resource_kind: str | None = None,
+        resource_name: str | None = None,
+    ) -> Resource:
+        candidate_by_id = {
+            candidate.candidate_id: candidate
+            for candidate in preparation.candidates
+        }
+        if candidate_id:
+            candidate = candidate_by_id.get(candidate_id)
+            if candidate is None:
+                raise ResourceSelectionError(
+                    "Select a resource from the discovered candidate list."
+                )
+            resource = candidate.resource
+        else:
+            if resource_kind not in {"Pod", "Deployment"}:
+                raise ResourceSelectionError("Select Pod or Deployment as the resource type.")
+            if (
+                not isinstance(resource_name, str)
+                or len(resource_name) > 253
+                or not _NAME.fullmatch(resource_name)
+                or any(
+                    len(part) > 63 or not _LABEL.fullmatch(part)
+                    for part in resource_name.split(".")
+                )
+            ):
+                raise ResourceSelectionError("Enter a valid Kubernetes resource name.")
+            resource = Resource(
+                kind=resource_kind,
+                namespace=self._allowed_namespace,
+                name=resource_name,
+            )
+
+        if resource.namespace != self._allowed_namespace:
+            raise ResourceSelectionError("Only the approved namespace is allowed.")
+        response = EvidenceResponse.model_validate(self._verifier(resource))
+        if response.resource != resource:
+            raise ResourceSelectionError(
+                "Kubernetes verification returned evidence for a different resource."
+            )
+        try:
+            status = response.status
+            error = response.error
+        except AttributeError as exc:
+            raise ResourceSelectionError(
+                "The Kubernetes verifier returned an invalid response."
+            ) from exc
+        if status != "success":
+            if error is None:
+                raise ResourceSelectionError(
+                    "Kubernetes returned an incomplete error while verifying the "
+                    "selected resource."
+                )
+            code = error.code
+            if code == "NOT_FOUND":
+                raise ResourceSelectionError(
+                    "That resource was not found in online-boutique. Refresh the "
+                    "candidate list or check the name."
+                )
+            raise ResourceSelectionError(
+                f"Kubernetes could not verify the selected resource ({code})."
+            )
+        return resource
+
+    def _classify(self, description: str) -> IncidentClassification:
+        response = self._llm.invoke_json(
+            system_prompt=INCIDENT_CLASSIFICATION_PROMPT,
+            payload={"incident_description": description},
+            output_model=ClassificationResponse,
+        )
+        if response.resource_name is not None:
+            name = response.resource_name.strip()
+            if (
+                not name
+                or not _NAME.fullmatch(name)
+                or name.casefold() not in description.casefold()
+            ):
+                raise InvalidBedrockResponseError(
+                    "Bedrock classification returned a resource name not explicitly "
+                    "present in the incident description."
+                )
+            response.resource_name = name
+        incident_type = response.incident_type
+        if response.incident_type_confidence != "high":
+            incident_type = "Unknown / Other"
+        resource_kind = response.resource_kind
+        resource_name = response.resource_name
+        if response.resource_confidence != "high":
+            resource_kind = "Unknown"
+            resource_name = None
+        if resource_kind == "Unknown":
+            resource_name = None
+        try:
+            return IncidentClassification(
+                incident_type=incident_type,
+                incident_type_confidence=response.incident_type_confidence,
+                resource_kind=resource_kind,
+                resource_name=resource_name,
+                resource_confidence=response.resource_confidence,
+                rationale=response.rationale[:500],
+            )
+        except ValidationError as exc:
+            raise InvalidBedrockResponseError(
+                "Bedrock classification did not match the incident schema."
+            ) from exc
+
+    def _select_resource(
+        self,
+        description: str,
+        classification: IncidentClassification,
+        candidates: list[ResourceCandidate],
+    ) -> ResourceSelection:
+        offered = candidates[:_MAX_CANDIDATES_FOR_MODEL]
+        response = self._llm.invoke_json(
+            system_prompt=RESOURCE_SELECTION_PROMPT,
+            payload={
+                "incident_description": description,
+                "classification": classification,
+                "candidate_inventory_truncated": len(candidates) > len(offered),
+                "candidates": [
+                    {
+                        "candidate_id": item.candidate_id,
+                        "kind": item.resource.kind,
+                        "name": item.resource.name,
+                        "evidence": item.evidence,
+                    }
+                    for item in offered
+                ],
+            },
+            output_model=SelectionResponse,
+        )
+        if len(response.candidate_ids) != len(set(response.candidate_ids)):
+            raise InvalidBedrockResponseError(
+                "Bedrock returned duplicate resource candidates."
+            )
+        if len(candidates) > len(offered):
+            response.confidence = "low"
+            response.selected_candidate_id = None
+        if response.incident_type_confidence != "high":
+            response.incident_type = classification.incident_type
+        try:
+            return ResourceSelection.model_validate(response.model_dump())
+        except ValidationError as exc:
+            raise InvalidBedrockResponseError(
+                "Bedrock resource selection did not match the required schema."
+            ) from exc
