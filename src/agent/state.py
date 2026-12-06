@@ -1,7 +1,7 @@
 """Shared investigation state and structured output."""
 
 from datetime import datetime, timedelta
-from typing import Literal, TypedDict
+from typing import Literal, NotRequired, TypedDict
 
 from pydantic import BaseModel, JsonValue, field_validator
 
@@ -10,6 +10,51 @@ class Resource(BaseModel):
     kind: str
     namespace: str
     name: str
+
+
+IncidentType = Literal[
+    "CrashLoopBackOff",
+    "ImagePullBackOff",
+    "OOMKilled",
+    "Pending Pod",
+    "Deployment Failure",
+    "Unknown / Other",
+]
+ResourceKind = Literal["Pod", "Deployment", "Unknown"]
+Confidence = Literal["high", "medium", "low"]
+
+
+class IncidentClassification(BaseModel):
+    incident_type: IncidentType
+    incident_type_confidence: Confidence
+    resource_kind: ResourceKind
+    resource_name: str | None
+    resource_confidence: Confidence
+    rationale: str
+
+
+class ResourceCandidate(BaseModel):
+    candidate_id: str
+    resource: Resource
+    evidence: dict[str, JsonValue]
+
+
+class ResourceSelection(BaseModel):
+    selected_candidate_id: str | None
+    candidate_ids: list[str]
+    confidence: Confidence
+    incident_type: IncidentType
+    incident_type_confidence: Confidence
+    rationale: str
+
+
+class IncidentPreparation(BaseModel):
+    incident_description: str
+    classification: IncidentClassification
+    candidates: list[ResourceCandidate]
+    selected_resource: Resource | None
+    suggested_candidate_ids: list[str]
+    clarification_message: str | None
 
 
 class EvidenceError(BaseModel):
@@ -105,6 +150,7 @@ class InvestigationResult(BaseModel):
 class InvestigationState(TypedDict):
     incident_description: str
     affected_resource: Resource | None
+    incident_classification: NotRequired[IncidentClassification]
     evidence: list[EvidenceResponse]
     knowledge_sources: list[KnowledgeDocument]
     retrieval_error: str | None

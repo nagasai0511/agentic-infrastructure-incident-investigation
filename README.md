@@ -25,11 +25,14 @@ Architecture and interface documentation is maintained under `docs/`.
 
 ## Streamlit POC
 
-The single-page UI calls the existing LangGraph investigation workflow. Its
-composition root reuses the namespace-scoped, read-only Kubernetes tool
-registry, the Bedrock planner/analyst, and local ChromaDB retrieval with BGE
-embeddings. The UI does not implement tools or investigation logic, and it
-does not execute recommendations.
+The single-page UI accepts an incident description only. The application
+classifies it with a structured Bedrock response, discovers bounded pod and
+deployment evidence in `online-boutique`, and asks the user to select a
+resource when the live evidence does not uniquely confirm one. A selected
+resource is verified through the existing read-only Kubernetes tools before
+the LangGraph investigation starts. LangGraph remains responsible for
+evidence collection, retrieval, and analysis; the UI does not implement
+Kubernetes tools or execute recommendations.
 
 Configure `.env` at the repository root with the Bedrock variables documented
 in `.env.example`. Configure Kubernetes access with the existing
@@ -61,6 +64,11 @@ directory.
 Open the local URL printed by Streamlit (normally `http://localhost:8501`).
 Backend clients are cached for the Streamlit process; investigation results
 are kept only in the current browser session and are not cached across runs.
+If identification is ambiguous, the original description and classification
+are retained while the user selects a discovered pod/deployment or enters a
+name for read-only verification. Classification and resource selection are
+provisional; the investigation report is based on collected live evidence and
+still requires engineer review.
 The LangGraph backend does not currently expose per-stage progress events, so
 the UI reports the overall running state rather than inventing stage updates.
 
@@ -72,4 +80,6 @@ LANGSMITH_TRACING=false python -m pytest -q src/ui/tests src/agent/tests src/rag
 
 The first BGE model initialization may download model files. Live Bedrock and
 Kubernetes integration tests remain separately gated and require explicit
-opt-in.
+opt-in. Namespace-scoped resource discovery needs permission to list pods,
+deployments, and events in `online-boutique`; it does not access Secrets or
+perform Kubernetes write operations.

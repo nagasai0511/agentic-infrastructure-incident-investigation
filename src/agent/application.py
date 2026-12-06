@@ -1,11 +1,21 @@
 """Factory for a Bedrock-backed LangGraph investigation workflow."""
 
+from collections.abc import Callable, Sequence
+from functools import partial
+
 from .analyst import BedrockAnalyst
 from .bedrock import BedrockLLM, BedrockSettings, create_chat_model
 from .graph import build_graph
+from .intake import BedrockIncidentIntake
 from .nodes import Retriever
 from .planner import BedrockPlanner
+from .state import EvidenceResponse, Resource, ResourceCandidate
 from .tools import ToolRegistry
+from src.tools.kubernetes import (
+    KubernetesSettings,
+    discover_kubernetes_resources,
+    verify_kubernetes_resource,
+)
 
 
 def build_bedrock_graph(
@@ -35,4 +45,24 @@ def build_bedrock_graph(
     )
 
 
-__all__ = ["build_bedrock_graph"]
+def build_bedrock_intake(
+    *,
+    llm: BedrockLLM,
+    settings: KubernetesSettings,
+    discoverer: Callable[[], Sequence[ResourceCandidate]] | None = None,
+    verifier: Callable[[Resource], EvidenceResponse] | None = None,
+) -> BedrockIncidentIntake:
+    """Build the structured intake service using read-only Kubernetes discovery."""
+    if discoverer is None:
+        discoverer = partial(discover_kubernetes_resources, settings=settings)
+    if verifier is None:
+        verifier = partial(verify_kubernetes_resource, settings=settings)
+    return BedrockIncidentIntake(
+        llm,
+        discoverer=discoverer,
+        verifier=verifier,
+        allowed_namespace=settings.allowed_namespace,
+    )
+
+
+__all__ = ["build_bedrock_graph", "build_bedrock_intake"]

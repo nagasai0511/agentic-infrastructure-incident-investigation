@@ -30,11 +30,26 @@ class BGEEmbedder:
         if self._model.get_sentence_embedding_dimension() != self.dimensions:
             raise ValueError("Unexpected embedding model dimensions")
 
-    def _encode(self, texts: list[str]) -> list[list[float]]:
+    def _encode(
+        self,
+        texts: list[str],
+        *,
+        truncate_oversized: bool = False,
+    ) -> list[list[float]]:
         for text in texts:
-            tokens = self._model.tokenizer(
-                text, truncation=False, add_special_tokens=True
-            )["input_ids"]
+            if truncate_oversized:
+                tokens = self._model.tokenizer(
+                    text,
+                    truncation=True,
+                    max_length=self._model.max_seq_length,
+                    add_special_tokens=True,
+                )["input_ids"]
+            else:
+                tokens = self._model.tokenizer(
+                    text,
+                    truncation=False,
+                    add_special_tokens=True,
+                )["input_ids"]
             if len(tokens) > self._model.max_seq_length:
                 raise ValueError("Text exceeds the embedding model's token limit")
         return self._model.encode(
@@ -45,4 +60,7 @@ class BGEEmbedder:
         return self._encode(texts)
 
     def embed_query(self, text: str) -> list[float]:
-        return self._encode([QUERY_PREFIX + text])[0]
+        return self._encode(
+            [QUERY_PREFIX + text],
+            truncate_oversized=True,
+        )[0]

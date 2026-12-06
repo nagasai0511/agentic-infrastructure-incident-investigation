@@ -41,8 +41,12 @@ inferred category with a bounded selection of relevant live Kubernetes fields:
 pod phase, termination and waiting reasons, event reasons/messages, deployment
 conditions/replica counts, and error-signal log lines. It excludes unrelated
 cluster fields, filters routine logs, redacts common credential patterns, and
-caps the query at 4,000 characters. It does not send evidence to an external
-embedding service.
+caps the query at 4,000 characters. The query embedder also truncates to the
+model's token limit, since character count alone cannot guarantee a valid
+sequence length. The incident description and earlier query context are kept
+ahead of later evidence for this truncation. Document text that exceeds the
+model's token limit is rejected rather than silently truncated. It does not
+send evidence to an external embedding service.
 
 Guides are untrusted reference material. Their commands are never executed by
 this module and cannot authorize Kubernetes access or changes. Some guides

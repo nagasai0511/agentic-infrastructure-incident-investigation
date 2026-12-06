@@ -1,7 +1,6 @@
 """Simple Streamlit interface for the existing incident investigation graph."""
 
 import logging
-import re
 import sys
 from dataclasses import dataclass
 from pathlib import Path
@@ -14,36 +13,35 @@ if str(PROJECT_ROOT) not in sys.path:
 import streamlit as st
 from chromadb.errors import ChromaError
 
-from src.agent.application import build_bedrock_graph
+from src.agent.application import build_bedrock_graph, build_bedrock_intake
 from src.agent.bedrock import (
     BedrockConfigurationError,
     BedrockError,
+    BedrockLLM,
+    InvalidBedrockResponseError,
     BedrockSettings,
+    create_chat_model,
     sanitize_for_prompt,
 )
 from src.agent.graph import investigate
-from src.agent.state import InvestigationResult, Resource
+from src.agent.intake import BedrockIncidentIntake, ResourceSelectionError
+from src.agent.state import (
+    IncidentPreparation,
+    InvestigationResult,
+    Resource,
+)
 from src.rag.agent_adapter import make_retriever
 from src.rag.embeddings import BGEEmbedder
 from src.rag.store import ChromaStore
 from src.tools.kubernetes import (
     KubernetesConfigurationError,
+    KubernetesDiscoveryError,
     KubernetesSettings,
     build_kubernetes_tool_registry,
 )
-from src.tools.kubernetes.client import APPROVED_NAMESPACE
 
 LOGGER = logging.getLogger(__name__)
 RAG_DATABASE = PROJECT_ROOT / "src" / "rag" / "db"
-INCIDENT_TYPES = (
-    "CrashLoopBackOff",
-    "ImagePullBackOff",
-    "OOMKilled",
-    "Pending Pod",
-    "Deployment Failure",
-    "Unknown / Other",
-)
-_POD_NAME = re.compile(r"^[a-z0-9](?:[-a-z0-9.]*[a-z0-9])?$")
 _REMINDER = (
     "These findings are AI-generated recommendations. Review the evidence and "
     "validate the suggested actions before making infrastructure changes."
@@ -53,6 +51,7 @@ _REMINDER = (
 @dataclass(frozen=True)
 class InvestigationRuntime:
     graph: object
+    intake: BedrockIncidentIntake
     allowed_namespace: str
 
 
@@ -63,72 +62,36 @@ def get_runtime() -> InvestigationRuntime:
     kubernetes_settings = KubernetesSettings.from_environment()
     registry = build_kubernetes_tool_registry(settings=kubernetes_settings)
     store = ChromaStore(RAG_DATABASE, BGEEmbedder())
+    chat_model = create_chat_model(bedrock_settings)
+    llm = BedrockLLM(chat_model)
     graph = build_bedrock_graph(
         registry=registry,
         retriever=make_retriever(store),
         settings=bedrock_settings,
+        chat_model=chat_model,
     )
+    intake = build_bedrock_intake(llm=llm, settings=kubernetes_settings)
     return InvestigationRuntime(
         graph=graph,
+        intake=intake,
         allowed_namespace=registry.approved_namespace,
     )
-
-
-def validate_inputs(
-    *,
-    namespace: str,
-    pod_name: str,
-    description: str,
-    incident_type: str,
-    allowed_namespace: str,
-) -> str | None:
-    """Validate form values before invoking any backend tools or models."""
-    if namespace != allowed_namespace:
-        return "Only the configured Kubernetes namespace is allowed."
-    name = pod_name.strip()
-    if (
-        not name
-        or len(name) > 253
-        or not _POD_NAME.fullmatch(name)
-        or any(
-            len(part) > 63
-            or not re.fullmatch(r"[a-z0-9](?:[-a-z0-9]*[a-z0-9])?", part)
-            for part in name.split(".")
-        )
-    ):
-        return "Enter a valid Kubernetes pod or deployment name."
-    if not description.strip():
-        return "Enter an incident description."
-    if incident_type not in INCIDENT_TYPES:
-        return "Select a valid incident type."
-    return None
 
 
 def run_investigation(
     runtime: InvestigationRuntime,
     *,
-    namespace: str,
-    pod_name: str,
-    description: str,
-    incident_type: str,
+    preparation: IncidentPreparation,
+    resource: Resource,
     investigator: Callable[..., InvestigationResult] = investigate,
 ) -> InvestigationResult:
-    error = validate_inputs(
-        namespace=namespace,
-        pod_name=pod_name,
-        description=description,
-        incident_type=incident_type,
-        allowed_namespace=runtime.allowed_namespace,
-    )
-    if error:
-        raise ValueError(error)
-    resource_kind = "Deployment" if incident_type == "Deployment Failure" else "Pod"
-    resource = Resource(kind=resource_kind, namespace=namespace, name=pod_name.strip())
-    incident_description = f"Incident type: {incident_type}\n{description.strip()}"
+    if resource.namespace != runtime.allowed_namespace:
+        raise ValueError("Only the configured Kubernetes namespace is allowed.")
     return investigator(
         runtime.graph,
-        incident_description=incident_description,
+        incident_description=preparation.incident_description,
         affected_resource=resource,
+        incident_classification=preparation.classification,
     )
 
 
@@ -263,8 +226,23 @@ def render_report(result: InvestigationResult, incident_type: str) -> None:
 def _friendly_error(error: Exception) -> str:
     if isinstance(error, KubernetesConfigurationError):
         return "Kubernetes access is unavailable. Check the read-only kubeconfig and cluster connectivity."
+    if isinstance(error, KubernetesDiscoveryError):
+        messages = {
+            "AUTHENTICATION_FAILED": "Kubernetes authentication failed.",
+            "FORBIDDEN": "The read-only identity cannot list resources in the approved namespace.",
+            "API_TIMEOUT": "Kubernetes resource discovery timed out.",
+            "API_UNAVAILABLE": "Kubernetes resource discovery is unavailable.",
+        }
+        return messages.get(
+            error.code,
+            "Kubernetes resources could not be discovered in the approved namespace.",
+        )
+    if isinstance(error, ResourceSelectionError):
+        return str(error)
     if isinstance(error, BedrockConfigurationError):
         return "AWS Bedrock configuration or authentication failed. Check the configured region, model access, and credentials."
+    if isinstance(error, InvalidBedrockResponseError):
+        return f"Bedrock response failed validation: {error}"
     if isinstance(error, BedrockError):
         return "AWS Bedrock could not complete a valid investigation response. Please retry or review the application logs."
     if isinstance(error, ChromaError) or isinstance(error, (FileNotFoundError, OSError)):
@@ -276,6 +254,130 @@ def _friendly_error(error: Exception) -> str:
 
 def _display_error(error: Exception) -> None:
     st.error(_friendly_error(error))
+
+
+def _candidate_label(candidate) -> str:
+    evidence = candidate.evidence
+    if candidate.resource.kind == "Pod":
+        restarts = sum(
+            int(container.get("restart_count") or 0)
+            for container in evidence.get("containers", [])
+        )
+        details = f"phase={evidence.get('phase') or 'unknown'}, restarts={restarts}"
+    else:
+        details = (
+            f"ready={evidence.get('ready_replicas', 0)}/"
+            f"{evidence.get('desired_replicas') or 0}"
+        )
+    return (
+        f"{candidate.resource.kind}: {candidate.resource.name} "
+        f"({details})"
+    )
+
+
+def _stored_preparation() -> IncidentPreparation | None:
+    value = st.session_state.get("incident_preparation")
+    return IncidentPreparation.model_validate(value) if value else None
+
+
+def _run_selected_investigation(
+    runtime: InvestigationRuntime,
+    preparation: IncidentPreparation,
+    resource: Resource,
+) -> None:
+    st.session_state["selected_resource"] = resource.model_dump(mode="json")
+    st.session_state["investigation_status"] = "running"
+    try:
+        result = run_investigation(
+            runtime,
+            preparation=preparation,
+            resource=resource,
+        )
+    except Exception:
+        st.session_state["investigation_status"] = "failed"
+        raise
+    st.session_state["latest_investigation"] = result.model_dump(mode="json")
+    st.session_state["latest_incident_type"] = preparation.classification.incident_type
+    st.session_state["investigation_status"] = "completed"
+
+
+def _render_resource_clarification(
+    runtime_factory: Callable[[], InvestigationRuntime],
+) -> None:
+    if (
+        st.session_state.get("latest_investigation")
+        or st.session_state.get("selected_resource")
+    ):
+        return
+    preparation = _stored_preparation()
+    if preparation is None:
+        return
+
+    st.subheader("Resource clarification required")
+    if preparation.clarification_message:
+        st.info(preparation.clarification_message)
+    st.caption(
+        f"Incident classification: {preparation.classification.incident_type} "
+        f"({preparation.classification.incident_type_confidence} confidence). "
+        "Your original description is retained."
+    )
+    candidates_by_id = {
+        candidate.candidate_id: candidate
+        for candidate in preparation.candidates
+    }
+    offered_ids = [
+        candidate_id
+        for candidate_id in preparation.suggested_candidate_ids
+        if candidate_id in candidates_by_id
+    ]
+    with st.form("resource_clarification"):
+        candidate_id = st.selectbox(
+            "Discovered resources",
+            options=["", *offered_ids],
+            format_func=lambda value: (
+                "Choose a discovered resource"
+                if not value
+                else _candidate_label(candidates_by_id[value])
+            ),
+        )
+        resource_kind = st.selectbox("Manual resource type", options=["Pod", "Deployment"])
+        resource_name = st.text_input("Manual resource name")
+        submitted = st.form_submit_button("Continue investigation", type="primary")
+
+    if not submitted:
+        return
+    if not candidate_id and not resource_name.strip():
+        st.error("Select a discovered resource or enter a resource name.")
+        return
+
+    try:
+        runtime = runtime_factory()
+        with st.status(
+            "Verifying the selected resource and resuming investigation",
+            state="running",
+            expanded=True,
+        ) as status:
+            resource = runtime.intake.verify_selection(
+                preparation,
+                candidate_id=candidate_id or None,
+                resource_kind=resource_kind if not candidate_id else None,
+                resource_name=resource_name.strip() if not candidate_id else None,
+            )
+            st.session_state.pop("latest_investigation", None)
+            _run_selected_investigation(runtime, preparation, resource)
+            status.update(label="Investigation complete", state="complete", expanded=False)
+    except Exception as error:
+        st.session_state["investigation_status"] = (
+            "awaiting_resource"
+            if isinstance(error, ResourceSelectionError)
+            else "failed"
+        )
+        LOGGER.error(
+            "Clarified investigation failed (type=%s, detail=%s)",
+            type(error).__name__,
+            sanitize_for_prompt(str(error), max_chars=800),
+        )
+        _display_error(error)
 
 
 def main(
@@ -290,90 +392,96 @@ def main(
     st.header("Incident Details")
 
     with st.form("incident_form"):
-        namespace = st.selectbox(
-            "Namespace",
-            options=[APPROVED_NAMESPACE],
-            index=0,
-            help="The backend only permits its configured read-only namespace.",
-        )
-        incident_type = st.selectbox("Incident Type", options=INCIDENT_TYPES)
-        resource_prompt = (
-            "Pod name (enter the deployment name for Deployment Failure)"
-            if incident_type == "Deployment Failure"
-            else "Pod Name"
-        )
-        pod_name = st.text_input(resource_prompt)
         description = st.text_area(
             "Incident Description",
+            key="incident_description_input",
             placeholder=(
-                "Frontend pod is repeatedly restarting and showing "
-                "CrashLoopBackOff."
+                "The frontend application is unavailable. Its pod keeps restarting, "
+                "and users cannot access the application."
             ),
         )
         submitted = st.form_submit_button("Investigate", type="primary")
 
     if submitted:
-        st.session_state.pop("latest_investigation", None)
-        st.session_state.pop("latest_incident_type", None)
-        validation_error = validate_inputs(
-            namespace=namespace,
-            pod_name=pod_name,
-            description=description,
-            incident_type=incident_type,
-            allowed_namespace=APPROVED_NAMESPACE,
-        )
-        if validation_error:
-            st.error(validation_error)
+        if not description.strip():
+            st.error("Enter an incident description.")
         else:
             try:
                 with st.status(
-                    "Investigation in progress",
+                    "Classifying incident and identifying affected resources",
                     state="running",
                     expanded=True,
                 ) as status:
-                    try:
-                        st.write(
-                            "The LangGraph workflow is planning evidence collection, "
-                            "using registered read-only tools, retrieving ChromaDB "
-                            "knowledge, and analyzing with AWS Bedrock. Individual "
-                            "stage progress is not currently exposed by the backend."
+                    runtime = (runtime_factory or get_runtime)()
+                    existing = _stored_preparation()
+                    if (
+                        existing is not None
+                        and existing.incident_description == description.strip()
+                    ):
+                        preparation = existing
+                    else:
+                        st.session_state["investigation_status"] = "classifying"
+                        preparation = runtime.intake.prepare(description.strip())
+                        st.session_state.pop("latest_investigation", None)
+                        st.session_state.pop("selected_resource", None)
+                        st.session_state["incident_preparation"] = (
+                            preparation.model_dump(mode="json")
                         )
-                        runtime = (runtime_factory or get_runtime)()
-                        if namespace != runtime.allowed_namespace:
-                            raise ValueError(
-                                "Only the configured Kubernetes namespace is allowed."
-                            )
-                        result = run_investigation(
-                            runtime,
-                            namespace=namespace,
-                            pod_name=pod_name,
-                            description=description,
-                            incident_type=incident_type,
+
+                    selected_value = st.session_state.get("selected_resource")
+                    if preparation.selected_resource is not None:
+                        candidate_id = next(
+                            candidate.candidate_id
+                            for candidate in preparation.candidates
+                            if candidate.resource == preparation.selected_resource
                         )
-                        st.session_state["latest_investigation"] = result.model_dump(
-                            mode="json"
+                        resource = runtime.intake.verify_selection(
+                            preparation,
+                            candidate_id=candidate_id,
                         )
-                        st.session_state["latest_incident_type"] = incident_type
+                    elif selected_value:
+                        resource = Resource.model_validate(selected_value)
+                        resource = runtime.intake.verify_selection(
+                            preparation,
+                            candidate_id=next(
+                                (
+                                    candidate.candidate_id
+                                    for candidate in preparation.candidates
+                                    if candidate.resource == resource
+                                ),
+                                None,
+                            ),
+                            resource_kind=resource.kind,
+                            resource_name=resource.name,
+                        )
+                    else:
+                        st.session_state["investigation_status"] = "awaiting_resource"
+                        status.update(
+                            label="Resource identification requires clarification",
+                            state="complete",
+                            expanded=False,
+                        )
+                        resource = None
+
+                    if resource is not None:
+                        st.session_state.pop("latest_investigation", None)
+                        _run_selected_investigation(runtime, preparation, resource)
                         status.update(
                             label="Investigation complete",
                             state="complete",
                             expanded=False,
                         )
-                    except Exception:
-                        status.update(
-                            label="Investigation failed",
-                            state="error",
-                            expanded=True,
-                        )
-                        raise
             except Exception as error:
-                safe_diagnostic = sanitize_for_prompt(str(error), max_chars=800)
+                status_message = sanitize_for_prompt(str(error), max_chars=800)
                 LOGGER.error(
-                    "Investigation failed (type=%s, detail=%s)",
+                    "Incident intake or investigation failed (type=%s, detail=%s)",
                     type(error).__name__,
-                    safe_diagnostic,
+                    status_message,
                 )
+                st.session_state["investigation_status"] = "failed"
                 _display_error(error)
+
+    _render_resource_clarification(runtime_factory or get_runtime)
 
     stored_result = st.session_state.get("latest_investigation")
     if stored_result:

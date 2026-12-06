@@ -39,6 +39,7 @@ class BedrockPlanner:
         assessment = state["assessment"]
         payload: dict[str, Any] = {
             "incident_description": state["incident_description"],
+            "incident_classification": state.get("incident_classification"),
             "approved_namespace": self._registry.approved_namespace,
             "affected_resource": state["affected_resource"],
             "registered_tools": registered_tools,
@@ -64,6 +65,43 @@ class BedrockPlanner:
             payload=payload,
             output_model=PlannerResponse,
         )
+        try:
+            return self._validate_calls(response, state, registered_tools)
+        except InvalidBedrockResponseError as exc:
+            correction_prompt = (
+                PLANNING_PROMPT
+                + "\nYour previous plan failed validation: "
+                + f"{exc} The untrusted correction_context contains the failed plan. "
+                "Return a corrected plan using only registered tools and valid "
+                "arguments in the approved namespace. Do not repeat any call in "
+                "previous_tool_calls. If no uncompleted read-only call can help, "
+                "return an empty calls list."
+            )
+            response = self._llm.invoke_json(
+                system_prompt=correction_prompt,
+                payload={
+                    **payload,
+                    "correction_context": {
+                        "validation_error": str(exc),
+                        "failed_plan": response.model_dump(mode="json"),
+                    },
+                },
+                output_model=PlannerResponse,
+            )
+            try:
+                return self._validate_calls(response, state, registered_tools)
+            except InvalidBedrockResponseError as retry_error:
+                raise InvalidBedrockResponseError(
+                    "Bedrock planner returned an invalid tool call after one "
+                    f"correction attempt ({retry_error})"
+                ) from retry_error
+
+    def _validate_calls(
+        self,
+        response: PlannerResponse,
+        state: InvestigationState,
+        registered_tools: dict[str, tuple[str, ...]],
+    ) -> list[ToolCall]:
         if len(response.calls) > self._max_calls:
             raise InvalidBedrockResponseError(
                 "Bedrock planner exceeded the configured tool-call limit."
@@ -96,9 +134,18 @@ class BedrockPlanner:
                 if fingerprint in seen_calls:
                     raise ValueError("Tool call repeats an already completed request.")
             except (ValidationError, ValueError, KeyError) as exc:
+                if isinstance(exc, ValueError) and str(exc) == "Tool is not registered.":
+                    detail = "an unregistered tool"
+                elif isinstance(exc, ValueError) and str(exc).startswith(
+                    "Tool call repeats"
+                ):
+                    detail = "a repeated completed tool call"
+                elif isinstance(exc, ValueError) and "approved namespace" in str(exc):
+                    detail = "a call outside the approved namespace"
+                else:
+                    detail = "an invalid tool call or argument"
                 raise InvalidBedrockResponseError(
-                    "Bedrock planner requested an invalid, repeated, or "
-                    "unregistered tool call."
+                    f"Bedrock planner requested {detail}."
                 ) from exc
             seen_calls.add(fingerprint)
             calls.append(call)
