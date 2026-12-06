@@ -546,6 +546,74 @@ def test_analyst_accepts_diagnostic_cause_supported_by_cited_evidence():
     assert result.probable_causes[0].statement.endswith("OOMKilled.")
 
 
+def test_analyst_retries_once_for_invalid_evidence_pointer():
+    model = SequenceChatModel(
+        [
+            assessment_json(
+                facts=[
+                    {
+                        "statement": "The pod is running.",
+                        "evidence_refs": [
+                            {"evidence_index": 0, "json_pointer": "/missing"}
+                        ],
+                        "knowledge_refs": [],
+                    }
+                ]
+            ),
+            assessment_json(
+                facts=[
+                    {
+                        "statement": "The pod is running.",
+                        "evidence_refs": [
+                            {"evidence_index": 0, "json_pointer": "/phase"}
+                        ],
+                        "knowledge_refs": [],
+                    }
+                ]
+            ),
+        ]
+    )
+    investigation_state = state(
+        evidence=[
+            parsed_kube_response("get_pod_details", {"phase": "Running"})
+        ]
+    )
+
+    result = BedrockAnalyst(BedrockLLM(model))(investigation_state)
+
+    assert len(model.messages) == 2
+    assert "corrected full assessment" in model.messages[1][0].content
+    assert result.confirmed_facts[0].evidence_refs[0].json_pointer == "/phase"
+
+
+def test_analyst_still_rejects_invalid_pointer_after_bounded_retry():
+    invalid_assessment = assessment_json(
+        facts=[
+            {
+                "statement": "The pod is running.",
+                "evidence_refs": [
+                    {"evidence_index": 0, "json_pointer": "/missing"}
+                ],
+                "knowledge_refs": [],
+            }
+        ]
+    )
+    model = SequenceChatModel([invalid_assessment, invalid_assessment])
+    investigation_state = state(
+        evidence=[
+            parsed_kube_response("get_pod_details", {"phase": "Running"})
+        ]
+    )
+
+    with pytest.raises(
+        InvalidBedrockResponseError,
+        match="remained invalid after one correction attempt",
+    ):
+        BedrockAnalyst(BedrockLLM(model))(investigation_state)
+
+    assert len(model.messages) == 2
+
+
 def test_analyst_remaps_references_for_bounded_context_slices():
     model = SequenceChatModel(
         [

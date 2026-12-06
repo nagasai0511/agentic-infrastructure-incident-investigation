@@ -5,7 +5,7 @@ from unittest.mock import Mock
 import pytest
 from kubernetes.client.exceptions import ApiException
 
-from src.agent.state import ToolCall
+from src.agent.state import EvidenceResponse, ToolCall
 from src.agent.tools import ToolRegistry
 from src.tools.kubernetes import (
     KubernetesAPI,
@@ -136,7 +136,7 @@ def test_pod_details_serialize_conditions_container_states_and_limits():
         (503, "API_UNAVAILABLE"),
     ],
 )
-def test_api_errors_are_mapped_to_safe_evidence(status_code, error_code):
+def test_api_errors_are_mapped_to_safe_evidence(status_code, error_code, caplog):
     tools, _, core_v1, _ = make_tools()
     core_v1.read_namespaced_pod.side_effect = ApiException(
         status=status_code,
@@ -149,6 +149,8 @@ def test_api_errors_are_mapped_to_safe_evidence(status_code, error_code):
     assert response.error.code == error_code
     assert "do-not-return" not in response.error.message
     assert response.evidence == {}
+    assert "tool=get_pod_details" in caplog.text
+    assert f"error_code={error_code}" in caplog.text
 
 
 def test_network_timeout_is_reported_without_raw_exception_details():
@@ -284,6 +286,26 @@ def test_previous_logs_unavailable_is_reported_explicitly():
     assert response.evidence["previous_logs_status"] == "unavailable"
     assert response.evidence["previous_logs_error"]["code"] == "PREVIOUS_LOGS_UNAVAILABLE"
     assert "private response" not in str(response.evidence)
+
+
+def test_empty_container_logs_are_successful_structured_evidence():
+    tools, _, core_v1, _ = make_tools()
+    core_v1.read_namespaced_pod.return_value = make_pod()
+    core_v1.read_namespaced_pod_log.return_value = ""
+
+    response = tools.get_container_logs(
+        namespace=NAMESPACE,
+        pod_name=POD_NAME,
+        container_name=CONTAINER_NAME,
+        tail_lines=10,
+    )
+
+    assert response.status == "success"
+    assert response.error is None
+    assert response.evidence["container_name"] == CONTAINER_NAME
+    assert response.evidence["current_logs"] == ""
+    assert response.evidence["current_logs_status"] == "available"
+    assert EvidenceResponse.model_validate(response.model_dump(mode="json"))
 
 
 def test_events_are_filtered_bounded_serialized_and_redacted():
@@ -457,6 +479,18 @@ def test_deployment_replica_set_rbac_failure_is_explicit_partial_evidence():
     assert response.evidence["ready_replicas"] == 1
     assert response.evidence["associated_replicasets"] == []
     assert "do not expose this" not in str(response.evidence)
+
+
+def test_invalid_deployment_name_is_rejected_before_api_request():
+    tools, _, _, apps_v1 = make_tools()
+
+    with pytest.raises(ValueError, match="deployment name"):
+        tools.get_deployment_details(
+            namespace=NAMESPACE,
+            deployment_name="../frontend",
+        )
+
+    apps_v1.read_namespaced_deployment.assert_not_called()
 
 
 def test_registry_registers_only_approved_read_tools_and_prevalidates_calls():

@@ -22,3 +22,54 @@ Read `AGENTS.md` before contributing.
 See `src/agent/README.md` for Bedrock setup and agent usage.
 
 Architecture and interface documentation is maintained under `docs/`.
+
+## Streamlit POC
+
+The single-page UI calls the existing LangGraph investigation workflow. Its
+composition root reuses the namespace-scoped, read-only Kubernetes tool
+registry, the Bedrock planner/analyst, and local ChromaDB retrieval with BGE
+embeddings. The UI does not implement tools or investigation logic, and it
+does not execute recommendations.
+
+Configure `.env` at the repository root with the Bedrock variables documented
+in `.env.example`. Configure Kubernetes access with the existing
+`KUBECONFIG`/`KUBECONFIG_PATH` and `KUBERNETES_*` settings documented in
+`src/tools/kubernetes/README.md`. The UI is restricted by the backend to the
+`online-boutique` namespace.
+
+From the repository root, install the existing module dependencies and the UI
+dependency, then build the local Chroma index once:
+
+```bash
+python -m pip install -r src/agent/requirements.txt
+python -m pip install -r src/rag/requirements.txt
+python -m pip install -r src/tools/kubernetes/requirements.txt
+python -m pip install -r src/ui/requirements.txt
+python -m src.rag ingest
+```
+
+Start the application from the repository root:
+
+```bash
+streamlit run src/ui/streamlit_app.py
+```
+
+The entry point resolves the repository root relative to its own file, so
+project imports also work when Streamlit is launched from a different working
+directory.
+
+Open the local URL printed by Streamlit (normally `http://localhost:8501`).
+Backend clients are cached for the Streamlit process; investigation results
+are kept only in the current browser session and are not cached across runs.
+The LangGraph backend does not currently expose per-stage progress events, so
+the UI reports the overall running state rather than inventing stage updates.
+
+Run the UI and backend tests without live AWS or Kubernetes calls:
+
+```bash
+LANGSMITH_TRACING=false python -m pytest -q src/ui/tests src/agent/tests src/rag/tests src/tools/kubernetes/tests
+```
+
+The first BGE model initialization may download model files. Live Bedrock and
+Kubernetes integration tests remain separately gated and require explicit
+opt-in.

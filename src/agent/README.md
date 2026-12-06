@@ -59,7 +59,9 @@ malformed, incomplete, out-of-range or unsupported diagnostic output fails
 explicitly rather than producing a successful assessment. No other LLM provider
 or automatic provider fallback is implemented.
 The required output JSON schema is included in the trusted system message;
-malformed output is rejected rather than silently repaired.
+malformed output is rejected rather than silently repaired. An assessment with
+an invalid evidence JSON pointer receives one bounded correction attempt; it
+still fails explicitly if the corrected assessment does not validate.
 
 To send a minimal connectivity request (no incident or cluster data) to AWS:
 

@@ -12,7 +12,7 @@ from kubernetes import client, config
 from kubernetes.client import ApiClient, AppsV1Api, AuthorizationV1Api, CoreV1Api
 from kubernetes.config.config_exception import ConfigException
 
-_APPROVED_NAMESPACE = "online-boutique"
+APPROVED_NAMESPACE = "online-boutique"
 
 
 class KubernetesConfigurationError(RuntimeError):
@@ -22,7 +22,7 @@ class KubernetesConfigurationError(RuntimeError):
 @dataclass(frozen=True)
 class KubernetesSettings:
     kubeconfig_path: str | None = None
-    allowed_namespace: str = _APPROVED_NAMESPACE
+    allowed_namespace: str = APPROVED_NAMESPACE
     connect_timeout_seconds: float = 5.0
     read_timeout_seconds: float = 20.0
     max_log_lines: int = 200
@@ -31,9 +31,9 @@ class KubernetesSettings:
     max_replicasets: int = 20
 
     def __post_init__(self) -> None:
-        if self.allowed_namespace != _APPROVED_NAMESPACE:
+        if self.allowed_namespace != APPROVED_NAMESPACE:
             raise ValueError(
-                f"Only {_APPROVED_NAMESPACE} is approved for the initial POC."
+                f"Only {APPROVED_NAMESPACE} is approved for the initial POC."
             )
         for value in (self.connect_timeout_seconds, self.read_timeout_seconds):
             if not math.isfinite(value) or not 1 <= value <= 300:
@@ -69,7 +69,7 @@ class KubernetesSettings:
         if kubeconfig_path is not None:
             kubeconfig_path = os.path.expanduser(kubeconfig_path)
         allowed_namespace = (
-            environment.get("KUBERNETES_ALLOWED_NAMESPACE", _APPROVED_NAMESPACE).strip()
+            environment.get("KUBERNETES_ALLOWED_NAMESPACE", APPROVED_NAMESPACE).strip()
         )
         return cls(
             kubeconfig_path=kubeconfig_path,

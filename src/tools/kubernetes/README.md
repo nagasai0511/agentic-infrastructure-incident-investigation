@@ -101,11 +101,14 @@ Integration tests are marked `integration` and skipped by default. To run them
 against the configured K3s cluster:
 
 ```bash
-KUBERNETES_INTEGRATION_TESTS=1 \
+KUBECONFIG_PATH="$HOME/.kube/config" \
+  KUBERNETES_INTEGRATION_TESTS=1 \
   LANGSMITH_TRACING=false \
   python -m pytest -q -m integration src/tools/kubernetes/tests/test_kubernetes_integration.py
 ```
 
-They perform reads and non-persistent authorization-review requests only. No
-cluster configuration, Kubernetes resources, or RBAC policy is changed by the
-tests.
+The live checks verify the active kubeconfig context and TLS CA configuration,
+discover a running pod and frontend deployment dynamically, validate returned
+`EvidenceResponse` records, and check read-only RBAC. They perform reads and
+non-persistent authorization-review requests only. No cluster configuration,
+Kubernetes resources, or RBAC policy is changed by the tests.
