@@ -1,10 +1,84 @@
 """Bedrock-backed analyst callback for structured assessments."""
 
+import json
+import re
 from typing import Any
 
-from .bedrock import BedrockLLM
+from .bedrock import BedrockLLM, InvalidBedrockResponseError
 from .prompts import ANALYSIS_PROMPT
-from .state import Assessment, InvestigationState
+from .state import (
+    Assessment,
+    EvidenceReference,
+    InvestigationState,
+)
+
+_MAX_ANALYSIS_EVIDENCE = 6
+_MAX_ANALYSIS_KNOWLEDGE = 4
+_MAX_EVIDENCE_CHARS = 2_000
+_MAX_KNOWLEDGE_CHARS = 800
+_MAX_LOG_CHARS = 800
+_MAX_MESSAGE_CHARS = 400
+
+_DIAGNOSTIC_MARKERS: tuple[tuple[re.Pattern[str], re.Pattern[str]], ...] = (
+    (
+        re.compile(r"\bcrash[\s-]?loop[\s-]?back[\s-]?off\b", re.IGNORECASE),
+        re.compile(r"crash[\s-]?loop[\s-]?back[\s-]?off", re.IGNORECASE),
+    ),
+    (
+        re.compile(r"\bimage[\s-]?pull[\s-]?back[\s-]?off\b", re.IGNORECASE),
+        re.compile(r"image[\s-]?pull[\s-]?back[\s-]?off|errimagepull", re.IGNORECASE),
+    ),
+    (
+        re.compile(r"\berrimagepull\b", re.IGNORECASE),
+        re.compile(r"errimagepull|image[\s-]?pull[\s-]?back[\s-]?off", re.IGNORECASE),
+    ),
+    (re.compile(r"\boom[\s-]?killed\b", re.IGNORECASE), re.compile(r"oom[\s-]?killed", re.IGNORECASE)),
+    (
+        re.compile(r"\bfailed[\s-]?scheduling\b|\bunschedulable\b", re.IGNORECASE),
+        re.compile(r"failed[\s-]?scheduling|unschedulable", re.IGNORECASE),
+    ),
+    (
+        re.compile(r"\bprogress[\s-]?deadline[\s-]?exceeded\b", re.IGNORECASE),
+        re.compile(r"progress[\s-]?deadline[\s-]?exceeded", re.IGNORECASE),
+    ),
+)
+_SPECIFIC_CAUSAL_CLAIMS: tuple[tuple[re.Pattern[str], re.Pattern[str]], ...] = (
+    (
+        re.compile(
+            r"\b(?:invalid|incorrect|missing|expired)\s+(?:registry\s+)?credentials?\b"
+            r"|\b(?:registry\s+)?credentials?\s+(?:are\s+|were\s+)?"
+            r"(?:invalid|incorrect|missing|expired)\b"
+            r"|\b(?:registry\s+)?authentication\s+(?:failed|error)\b"
+            r"|\bunauthori[sz]ed\b|\bpull secret\b",
+            re.IGNORECASE,
+        ),
+        re.compile(
+            r"unauthori[sz]ed|authentication|credential|denied|pull.?secret",
+            re.IGNORECASE,
+        ),
+    ),
+    (
+        re.compile(
+            r"\b(?:image|manifest|tag|repository)\b.{0,32}"
+            r"\b(?:not found|does not exist|missing|unknown|unavailable)\b"
+            r"|\bmanifest unknown\b",
+            re.IGNORECASE,
+        ),
+        re.compile(r"not found|does not exist|manifest unknown|404|no such", re.IGNORECASE),
+    ),
+    (
+        re.compile(r"\binsufficient\s+(?:cpu|memory)\b", re.IGNORECASE),
+        re.compile(r"insufficient\s+(?:cpu|memory)", re.IGNORECASE),
+    ),
+    (
+        re.compile(r"\b(?:resource\s+)?quota\s+(?:was\s+)?exceeded\b", re.IGNORECASE),
+        re.compile(r"quota.{0,40}exceeded|exceeded.{0,40}quota", re.IGNORECASE),
+    ),
+    (
+        re.compile(r"\b(?:node selector|taint|toleration)\b", re.IGNORECASE),
+        re.compile(r"node selector|taint|toleration", re.IGNORECASE),
+    ),
+)
 
 
 class BedrockAnalyst:
@@ -12,16 +86,285 @@ class BedrockAnalyst:
         self._llm = llm
 
     def __call__(self, state: InvestigationState) -> Assessment:
+        evidence = [
+            item.model_copy(
+                update={
+                    "evidence": self._compact(
+                        item.evidence,
+                        budget=_MAX_EVIDENCE_CHARS,
+                    )
+                }
+            )
+            for item in state["evidence"][-_MAX_ANALYSIS_EVIDENCE:]
+        ]
+        knowledge = [
+            item.model_copy(
+                update={
+                    "metadata": self._compact(
+                        item.metadata,
+                        budget=300,
+                    ),
+                    "content": item.content[:_MAX_KNOWLEDGE_CHARS],
+                }
+            )
+            for item in state["knowledge_sources"][-_MAX_ANALYSIS_KNOWLEDGE:]
+        ]
+        evidence_offset = len(state["evidence"]) - len(evidence)
+        knowledge_offset = len(state["knowledge_sources"]) - len(knowledge)
         payload: dict[str, Any] = {
             "incident_description": state["incident_description"],
             "affected_resource": state["affected_resource"],
-            "evidence": state["evidence"][-12:],
-            "knowledge_sources": state["knowledge_sources"][-8:],
-            "tool_calls": state["tool_calls"][-12:],
-            "retrieval_error": state["retrieval_error"],
+            "evidence": evidence,
+            "knowledge_sources": knowledge,
+            "tool_calls": state["tool_calls"][-8:],
+            "retrieval_error": (
+                state["retrieval_error"][:500]
+                if state["retrieval_error"] is not None
+                else None
+            ),
         }
-        return self._llm.invoke_json(
+        assessment = self._llm.invoke_json(
             system_prompt=ANALYSIS_PROMPT,
             payload=payload,
             output_model=Assessment,
         )
+        self._validate_evidence_support(assessment, evidence, knowledge)
+        assessment = self._remap_references(
+            assessment,
+            evidence_count=len(evidence),
+            evidence_offset=evidence_offset,
+            knowledge_count=len(knowledge),
+            knowledge_offset=knowledge_offset,
+        )
+        return assessment
+
+    @staticmethod
+    def _compact(value: Any, *, budget: int, key: str = "") -> Any:
+        if budget <= 0:
+            return "[TRUNCATED]"
+        if isinstance(value, dict):
+            result = {}
+            for child_key, child in value.items():
+                if budget <= 0:
+                    break
+                result[child_key] = BedrockAnalyst._compact(
+                    child,
+                    budget=budget,
+                    key=str(child_key),
+                )
+                budget -= len(str(child_key))
+                budget -= len(json.dumps(result[child_key], ensure_ascii=False))
+            return result
+        if isinstance(value, list):
+            result = []
+            for child in value[:10]:
+                if budget <= 0:
+                    break
+                compacted = BedrockAnalyst._compact(child, budget=budget)
+                result.append(compacted)
+                budget -= len(json.dumps(compacted, ensure_ascii=False))
+            return result
+        if isinstance(value, str):
+            limit = (
+                _MAX_LOG_CHARS
+                if key in {"current_logs", "previous_logs"}
+                else _MAX_MESSAGE_CHARS
+                if key in {"message", "content"}
+                else 300
+            )
+            clipped = value[-limit:] if key in {"current_logs", "previous_logs"} else value[:limit]
+            return clipped[:budget]
+        if value is None or isinstance(value, (bool, int, float)):
+            return value
+        return str(value)[: min(300, budget)]
+
+    @staticmethod
+    def _remap_references(
+        assessment: Assessment,
+        *,
+        evidence_count: int,
+        evidence_offset: int,
+        knowledge_count: int,
+        knowledge_offset: int,
+    ) -> Assessment:
+        def map_evidence(ref: EvidenceReference) -> EvidenceReference:
+            if not 0 <= ref.evidence_index < evidence_count:
+                raise InvalidBedrockResponseError(
+                    "Bedrock assessment referenced evidence outside the supplied context."
+                )
+            return ref.model_copy(
+                update={"evidence_index": ref.evidence_index + evidence_offset}
+            )
+
+        def map_knowledge(index: int) -> int:
+            if not 0 <= index < knowledge_count:
+                raise InvalidBedrockResponseError(
+                    "Bedrock assessment referenced knowledge outside the supplied context."
+                )
+            return index + knowledge_offset
+
+        updates: dict[str, Any] = {}
+        for field_name in (
+            "confirmed_facts",
+            "probable_causes",
+            "assumptions",
+            "recommendations",
+        ):
+            updates[field_name] = [
+                item.model_copy(
+                    update={
+                        "evidence_refs": [map_evidence(ref) for ref in item.evidence_refs],
+                        "knowledge_refs": [
+                            map_knowledge(index) for index in item.knowledge_refs
+                        ],
+                    }
+                )
+                for item in getattr(assessment, field_name)
+            ]
+        updates["contradictions"] = [
+            item.model_copy(
+                update={
+                    "evidence_refs": [map_evidence(ref) for ref in item.evidence_refs]
+                }
+            )
+            for item in assessment.contradictions
+        ]
+        return assessment.model_copy(update=updates)
+
+    @staticmethod
+    def _validate_evidence_support(
+        assessment: Assessment,
+        evidence: list[Any],
+        knowledge: list[Any],
+    ) -> None:
+        if any(not item.strip() for item in assessment.missing_information):
+            raise InvalidBedrockResponseError(
+                "Bedrock returned an empty missing-information item."
+            )
+        all_findings = (
+            assessment.confirmed_facts
+            + assessment.probable_causes
+            + assessment.assumptions
+        )
+        for finding in all_findings:
+            if not finding.statement.strip():
+                raise InvalidBedrockResponseError(
+                    "Bedrock returned an empty assessment statement."
+                )
+            for ref in finding.evidence_refs:
+                if not 0 <= ref.evidence_index < len(evidence):
+                    raise InvalidBedrockResponseError(
+                        "Bedrock assessment contains an out-of-range evidence reference."
+                    )
+                if ref.json_pointer:
+                    BedrockAnalyst._resolve_pointer(
+                        evidence[ref.evidence_index].evidence,
+                        ref.json_pointer,
+                    )
+            for index in finding.knowledge_refs:
+                if not 0 <= index < len(knowledge):
+                    raise InvalidBedrockResponseError(
+                        "Bedrock assessment contains an out-of-range knowledge reference."
+                    )
+        for recommendation in assessment.recommendations:
+            if not recommendation.action.strip():
+                raise InvalidBedrockResponseError(
+                    "Bedrock returned an empty recommendation."
+                )
+            if not recommendation.evidence_refs and not recommendation.knowledge_refs:
+                raise InvalidBedrockResponseError(
+                    "Bedrock recommendation has no evidence or knowledge citation."
+                )
+            for ref in recommendation.evidence_refs:
+                if (
+                    not 0 <= ref.evidence_index < len(evidence)
+                    or evidence[ref.evidence_index].status != "success"
+                ):
+                    raise InvalidBedrockResponseError(
+                        "Bedrock recommendation cited unsuccessful or missing evidence."
+                    )
+                if ref.json_pointer:
+                    BedrockAnalyst._resolve_pointer(
+                        evidence[ref.evidence_index].evidence,
+                        ref.json_pointer,
+                    )
+            for index in recommendation.knowledge_refs:
+                if not 0 <= index < len(knowledge):
+                    raise InvalidBedrockResponseError(
+                        "Bedrock recommendation cited missing knowledge."
+                    )
+        for contradiction in assessment.contradictions:
+            if not contradiction.description.strip():
+                raise InvalidBedrockResponseError(
+                    "Bedrock returned an empty contradiction description."
+                )
+            successful_refs = set()
+            for ref in contradiction.evidence_refs:
+                if (
+                    not 0 <= ref.evidence_index < len(evidence)
+                    or evidence[ref.evidence_index].status != "success"
+                ):
+                    raise InvalidBedrockResponseError(
+                        "Bedrock contradictions must cite successful live evidence."
+                    )
+                if ref.json_pointer:
+                    BedrockAnalyst._resolve_pointer(
+                        evidence[ref.evidence_index].evidence,
+                        ref.json_pointer,
+                    )
+                successful_refs.add(ref.evidence_index)
+            if len(successful_refs) < 2:
+                raise InvalidBedrockResponseError(
+                    "Bedrock contradictions require at least two successful live evidence references."
+                )
+        for finding in assessment.confirmed_facts + assessment.probable_causes:
+            if not finding.evidence_refs:
+                raise InvalidBedrockResponseError(
+                    "Bedrock facts and probable causes require live evidence citations."
+                )
+            referenced_evidence = []
+            for ref in finding.evidence_refs:
+                item = evidence[ref.evidence_index]
+                if item.status != "success":
+                    raise InvalidBedrockResponseError(
+                        "Bedrock facts and probable causes must cite successful live evidence."
+                    )
+                value: Any = item.evidence
+                if ref.json_pointer:
+                    value = BedrockAnalyst._resolve_pointer(value, ref.json_pointer)
+                referenced_evidence.append(
+                    json.dumps(value, ensure_ascii=False, sort_keys=True)
+                )
+            cited_text = " ".join(referenced_evidence)
+            for claim, support in _DIAGNOSTIC_MARKERS + _SPECIFIC_CAUSAL_CLAIMS:
+                if claim.search(finding.statement) and not support.search(cited_text):
+                    raise InvalidBedrockResponseError(
+                        "Bedrock made a diagnostic claim not supported by its cited evidence."
+                    )
+
+    @staticmethod
+    def _resolve_pointer(value: Any, pointer: str) -> Any:
+        if not pointer.startswith("/"):
+            raise InvalidBedrockResponseError(
+                "Bedrock assessment contains an invalid evidence JSON pointer."
+            )
+        for raw_part in pointer[1:].split("/"):
+            if re.search(r"~(?![01])", raw_part):
+                raise InvalidBedrockResponseError(
+                    "Bedrock assessment contains an invalid evidence JSON pointer."
+                )
+            part = raw_part.replace("~1", "/").replace("~0", "~")
+            if isinstance(value, dict) and part in value:
+                value = value[part]
+            elif isinstance(value, list) and re.fullmatch(r"0|[1-9][0-9]*", part):
+                index = int(part)
+                if index >= len(value):
+                    raise InvalidBedrockResponseError(
+                        "Bedrock assessment contains an out-of-range evidence JSON pointer."
+                    )
+                value = value[index]
+            else:
+                raise InvalidBedrockResponseError(
+                    "Bedrock assessment JSON pointer does not identify supplied evidence."
+                )
+        return value

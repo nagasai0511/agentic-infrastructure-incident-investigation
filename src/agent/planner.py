@@ -1,6 +1,7 @@
 """Bedrock-backed planning callback for the LangGraph workflow."""
 
 from collections.abc import Callable
+import json
 from typing import Any
 
 from pydantic import BaseModel, ConfigDict, JsonValue, ValidationError
@@ -43,6 +44,13 @@ class BedrockPlanner:
             "registered_tools": registered_tools,
             "max_calls": self._max_calls,
             "iteration": state["iterations"],
+            "previous_tool_calls": [
+                {
+                    "tool_name": call.tool_name,
+                    "arguments": call.arguments,
+                }
+                for call in state["tool_calls"][-20:]
+            ],
             "evidence": state["evidence"][-8:],
             "missing_information": (
                 assessment.missing_information if assessment is not None else []
@@ -62,6 +70,14 @@ class BedrockPlanner:
             )
 
         calls = []
+        seen_calls = {
+            json.dumps(
+                {"tool_name": call.tool_name, "arguments": call.arguments},
+                sort_keys=True,
+                separators=(",", ":"),
+            )
+            for call in state["tool_calls"]
+        }
         for item in response.calls:
             if set(item) != {"tool_name", "arguments"}:
                 raise InvalidBedrockResponseError(
@@ -72,10 +88,19 @@ class BedrockPlanner:
                 if call.tool_name not in registered_tools:
                     raise ValueError("Tool is not registered.")
                 self._registry.validate_call(call)
+                fingerprint = json.dumps(
+                    {"tool_name": call.tool_name, "arguments": call.arguments},
+                    sort_keys=True,
+                    separators=(",", ":"),
+                )
+                if fingerprint in seen_calls:
+                    raise ValueError("Tool call repeats an already completed request.")
             except (ValidationError, ValueError, KeyError) as exc:
                 raise InvalidBedrockResponseError(
-                    "Bedrock planner requested an invalid or unregistered tool call."
+                    "Bedrock planner requested an invalid, repeated, or "
+                    "unregistered tool call."
                 ) from exc
+            seen_calls.add(fingerprint)
             calls.append(call)
         return calls
 

@@ -4,7 +4,7 @@ This POC ingests the five guides in `knowledge_base/` into a persistent local
 Chroma collection using the CPU-only `BAAI/bge-small-en-v1.5` embedding model
 at revision `5c38ec7c405ec4b44b94cc5a9bb96e735b38267a`.
 The model is downloaded on first use; ingestion and queries run locally after
-the model is available. The Gemini model and Kubernetes APIs are not used here.
+the model is available. This module uses neither an LLM nor Kubernetes APIs.
 After the model is cached, set `HF_HUB_OFFLINE=1` and
 `TRANSFORMERS_OFFLINE=1` to prevent model-hub access.
 
@@ -35,12 +35,18 @@ collection. A change to these settings requires a separate, newly built index.
 Search results contain passage text, title, section, source, document ID,
 issue type, version, the README's suggested platform, scope and content type,
 and cosine distance. Lower distance means greater
-similarity; a distance is not a probability or proof. The agent adapter places
-the distance and metadata in `KnowledgeDocument.metadata` and uses only the
-incident description for its query. It does not send evidence to an external
+similarity; a distance is not a probability or proof. The agent adapter places the distance and metadata in
+`KnowledgeDocument.metadata`. Its query combines the incident description and
+inferred category with a bounded selection of relevant live Kubernetes fields:
+pod phase, termination and waiting reasons, event reasons/messages, deployment
+conditions/replica counts, and error-signal log lines. It excludes unrelated
+cluster fields, filters routine logs, redacts common credential patterns, and
+caps the query at 4,000 characters. It does not send evidence to an external
 embedding service.
 
 Guides are untrusted reference material. Their commands are never executed by
 this module and cannot authorize Kubernetes access or changes. Some guides
 mention capabilities outside the approved tools; these require human follow-up.
 Retrieval does not establish a root cause or replace live evidence.
+Retrieved passages remain untrusted input to the Bedrock analyst; they cannot
+prove live cluster state or override tool, namespace, or read-only restrictions.
