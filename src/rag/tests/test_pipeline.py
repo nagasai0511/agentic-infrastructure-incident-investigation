@@ -8,9 +8,15 @@ import pytest
 from chromadb.errors import NotFoundError
 
 from src.agent.graph import build_graph, investigate
-from src.agent.state import Assessment, Recommendation
+from src.agent.state import (
+    Assessment,
+    EvidenceResponse,
+    Recommendation,
+    Resource,
+)
 from src.agent.tools import ToolRegistry
-from src.rag.agent_adapter import make_retriever
+from src.rag import agent_adapter
+from src.rag.agent_adapter import build_retrieval_query, make_retriever
 from src.rag.chunking import chunk_document
 from src.rag.documents import Document, load_documents
 from src.rag.retrieval import ingest, retrieve
@@ -202,6 +208,82 @@ def test_agent_adapter_preserves_citations_and_distance(guides, store):
     assert isinstance(source.metadata["distance"], float)
     assert result.assessment.recommendations[0].knowledge_refs == [0]
     assert result.human_review_required
+
+
+def test_contextual_retrieval_uses_relevant_diagnostic_signals_only(
+    store, monkeypatch
+):
+    timestamp = "2026-12-05T10:00:00Z"
+    evidence = [
+        EvidenceResponse(
+            tool_name="get_pod_details",
+            status="success",
+            resource=Resource(kind="Pod", namespace="online-boutique", name="checkout"),
+            evidence={
+                "phase": "Pending",
+                "containers": [
+                    {
+                        "last_termination_state": {
+                            "terminated": {"reason": "OOMKilled"}
+                        }
+                    }
+                ],
+                "current_logs": (
+                    "routine startup line\n"
+                    "ERROR connection refused to database\n"
+                    "password=do-not-index-this\n"
+                    "AWS_SECRET_ACCESS_KEY=do-not-index-this-either"
+                ),
+                "unrelated_cluster_dump": {
+                    "phase": "this unrelated value should not be in the query"
+                },
+            },
+            source="kubernetes_api",
+            collected_at=timestamp,
+            error=None,
+        ),
+        EvidenceResponse(
+            tool_name="get_pod_events",
+            status="success",
+            resource=Resource(kind="Pod", namespace="online-boutique", name="checkout"),
+            evidence={
+                "events": [
+                    {
+                        "reason": "FailedScheduling",
+                        "message": "0/3 nodes available: Insufficient cpu",
+                    }
+                ]
+            },
+            source="kubernetes_api",
+            collected_at=timestamp,
+            error=None,
+        ),
+    ]
+    state = {
+        "incident_description": "Checkout pod is Pending",
+        "evidence": evidence,
+    }
+
+    query = build_retrieval_query(state)
+    queries = []
+    monkeypatch.setattr(
+        agent_adapter,
+        "retrieve",
+        lambda _store, query, *, limit: queries.append((query, limit)) or [],
+    )
+    make_retriever(store, limit=3)(state)
+
+    assert "Pending Pod" in query
+    assert "OOMKilled" in query
+    assert "FailedScheduling" in query
+    assert "Insufficient cpu" in query
+    assert "ERROR connection refused" in query
+    assert "routine startup line" not in query
+    assert "unrelated_cluster_dump" not in query
+    assert "password=do-not-index-this" not in query
+    assert "do-not-index-this-either" not in query
+    assert len(query) <= 4_000
+    assert queries == [(query, 3)]
 
 
 def test_untrusted_guide_commands_are_retrieved_as_data(guides, store, monkeypatch):

@@ -23,26 +23,43 @@ LANGSMITH_TRACING=false python -m pytest -q src/agent/tests
 Copy `.env.example` to `.env` and set `AWS_REGION` and `BEDROCK_MODEL_ID` to
 values available to your AWS account. The application loads the repository
 root `.env` without overriding already-set process variables. It accepts
-`BEDROCK_API_KEY` and maps it at runtime to the AWS SDK's
-`AWS_BEARER_TOKEN_BEDROCK`; alternatively use the normal AWS credential
-provider chain (environment credentials, shared profiles, or workload
-identity). Configured SDK credentials are not added to model prompts or
-application error messages. `.env` is gitignored.
+`AWS_BEARER_TOKEN_BEDROCK` directly or the compatibility alias
+`BEDROCK_API_KEY`. If both are configured, `AWS_BEARER_TOKEN_BEDROCK` wins.
+The key is held as a Pydantic `SecretStr` and passed to the installed
+`ChatBedrockConverse` client; it is not copied into process environment,
+prompts, or application error messages. Leave both bearer variables unset to
+use the standard AWS credential provider chain (environment credentials,
+`AWS_PROFILE`/shared profiles, or workload identity). Do not commit `.env`;
+it is gitignored.
 
-The Bedrock API key must be authorized for the selected model and region. Ensure
-the AWS identity/key policy allows `bedrock:CallWithBearerToken` for API-key
-authentication and `bedrock:InvokeModel` for the selected model or inference
-profile. Model availability and supported inference settings vary by region and
-model. `BEDROCK_ENDPOINT` is optional and must be an HTTPS Bedrock Runtime
-endpoint compatible with the Converse API. Leave it unset to use the regional
-default; the Bedrock Mantle endpoint is not compatible with this client.
+Configuration variables in `.env.example`:
+
+- `AWS_REGION` (or `AWS_DEFAULT_REGION`) and `BEDROCK_MODEL_ID` are required.
+- `BEDROCK_TEMPERATURE` defaults to `0`; valid range is 0–1.
+- `BEDROCK_MAX_TOKENS` defaults to `2048`; it is capped at 8192 by this
+  application and must also stay within the selected model's documented output
+  limit.
+- `BEDROCK_CONNECT_TIMEOUT_SECONDS` defaults to `10`;
+  `BEDROCK_TIMEOUT_SECONDS` defaults to `60`; each is bounded to 1–300.
+- `BEDROCK_MAX_RETRIES` defaults to `2` and is bounded to 0–5.
+- `BEDROCK_ENDPOINT` is optional and must be an HTTPS Bedrock Runtime endpoint
+  compatible with Converse. Leave it unset for the regional default; Bedrock
+  Mantle endpoints are not compatible with `ChatBedrockConverse`.
+- Set one of `BEDROCK_API_KEY` or `AWS_BEARER_TOKEN_BEDROCK` for bearer-token
+  authentication, or neither to use the AWS SDK credential chain.
+
+The API key must be authorized for the selected model and region. Ensure the
+identity policy allows `bedrock:CallWithBearerToken` for API-key authentication
+and `bedrock:InvokeModel` for the selected model or inference profile.
 
 The client uses `ChatBedrockConverse`, deterministic temperature by default,
-configured maximum output tokens, request timeouts, and bounded SDK retries.
-Responses are requested as JSON and strictly validated with the existing
-Pydantic `ToolCall` and `Assessment` models; invalid output raises an error
-rather than producing a success-shaped fallback. There is no Ollama/Gemini
-provider or automatic provider fallback.
+configured output limits, request timeouts, and bounded SDK retries. Responses
+are parsed as JSON and validated against existing Pydantic schemas. Truncated,
+malformed, incomplete, out-of-range or unsupported diagnostic output fails
+explicitly rather than producing a successful assessment. No other LLM provider
+or automatic provider fallback is implemented.
+The required output JSON schema is included in the trusted system message;
+malformed output is rejected rather than silently repaired.
 
 To send a minimal connectivity request (no incident or cluster data) to AWS:
 
@@ -119,6 +136,65 @@ arbitrary Python callbacks. Real model, tool, and retrieval integrations need
 contract agreement and integration testing before use.
 
 The local RAG module provides a `make_retriever` adapter for this callback
-interface. See `src/rag/README.md` for index setup and limitations. The adapter
-queries only the incident description and returns source metadata and cosine
-distance. Live Kubernetes integrations remain a separate workstream.
+interface. Its bounded query combines the incident description/category with
+selected Kubernetes status, termination, event, and error details; it does not
+embed an unrestricted cluster dump. See `src/rag/README.md` for index setup and
+limitations. The adapter returns source metadata and cosine distance.
+
+## Mock evaluation and live validation
+
+The mocked suite covers the five incident scenarios, relevant tool selection,
+iterative collection when information is missing, evidence references,
+confidence/recommendation shape, contradictory evidence, and prompt-injection
+handling. These checks do not call AWS:
+
+```bash
+LANGSMITH_TRACING=false python -m pytest -q src/agent/tests src/rag/tests
+```
+
+For a real AWS check, first configure `.env`, verify model availability,
+permissions, and the selected model's output limit, then run either:
+
+```bash
+python -m src.agent.bedrock_check
+```
+
+or explicitly opt in to the minimal live pytest check:
+
+```bash
+RUN_BEDROCK_LIVE_TESTS=1 \
+  LANGSMITH_TRACING=false \
+  python -m pytest -q -m bedrock_live \
+  src/agent/tests/test_bedrock_live.py::test_bedrock_converse_live_connectivity
+```
+
+Both commands send a small prompt to AWS Bedrock. Do not run them with incident
+or cluster content unless that data transfer is approved.
+
+To exercise real Bedrock planning and analysis with synthetic ImagePullBackOff
+pod/event evidence and a fixed knowledge passage, without cluster access:
+
+```bash
+RUN_BEDROCK_LIVE_TESTS=1 LANGSMITH_TRACING=false \
+  python -m pytest -vv -rP --log-level=INFO \
+  src/agent/tests/test_bedrock_live.py::test_bedrock_live_image_pull_investigation
+```
+
+This evaluation logs the structured investigation result and checks tool
+selection, a manifest/tag-related cause supported by event evidence, and an
+image-related recommendation. It permits at most two planning/analysis rounds
+and disables SDK retries. It incurs AWS charges and is not a general reasoning
+quality benchmark; model phrasing and outcomes may vary.
+Live attempts have exposed schema and citation-format failures that mocked
+responses do not exercise. Schema and citation guidance is explicit, but a
+model can still return invalid references; those fail the evaluation rather
+than being accepted as a successful investigation.
+
+Known limitations: the mocked evaluation validates contracts and selected
+Kubernetes diagnostic claims but cannot prove general semantic entailment or
+root-cause accuracy. References are structurally checked and diagnostic
+markers are checked against cited fields; engineers must review conclusions.
+The workflow always requires human review. Live Bedrock behavior depends on
+model capabilities, model access, region, account policy, and credentials.
+Graph integration also requires an approved `ToolRegistry` and initialized
+local Chroma retriever supplied by the application composition root.
