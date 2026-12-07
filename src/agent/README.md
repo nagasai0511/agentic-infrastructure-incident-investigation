@@ -58,6 +58,10 @@ are parsed as JSON and validated against existing Pydantic schemas. Truncated,
 malformed, incomplete, or out-of-range output fails explicitly rather than
 producing a successful assessment. No other LLM provider
 or automatic provider fallback is implemented.
+The central assistant retries the full request once, after a five-second delay,
+when Bedrock reports a retryable throttle. This applies to both new submissions
+and clarified investigations; other invocation and validation failures remain
+explicit.
 The required output JSON schema is included in the trusted system message;
 malformed output is rejected rather than silently repaired. An assessment with
 an invalid evidence JSON pointer, unsupported diagnostic claim, invalid
@@ -114,8 +118,9 @@ incident description. The tests provide complete mock usage examples.
 
 The planner returns `ToolCall` objects; the registry validates the tool name,
 namespace, arguments, and response against the Kubernetes evidence contract.
-An invalid planner response receives one bounded correction attempt, and the
-registry revalidates every corrected call before any tool can execute.
+An invalid planner response receives one bounded correction attempt. Completed
+calls repeated in that corrected response are logged and ignored; remaining
+calls are revalidated by the registry before any tool can execute.
 The retriever returns `KnowledgeDocument` objects; this is a provisional
 agent-facing shape that must be agreed with the RAG owner. The analyst returns
 an `Assessment` with references into the current evidence and knowledge lists.

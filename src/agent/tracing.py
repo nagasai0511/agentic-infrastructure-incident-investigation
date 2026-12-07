@@ -16,6 +16,16 @@ _REQUEST_ID: ContextVar[str | None] = ContextVar("request_trace_id", default=Non
 _OPERATION: ContextVar[str | None] = ContextVar("trace_operation", default=None)
 _LOGGER = logging.getLogger("agent.trace")
 _LOGGER.setLevel(logging.INFO)
+_TRACE_HANDLER_MARKER = "_agent_trace_handler"
+if not any(
+    getattr(handler, _TRACE_HANDLER_MARKER, False) for handler in _LOGGER.handlers
+):
+    _trace_handler = logging.StreamHandler()
+    _trace_handler.setLevel(logging.INFO)
+    _trace_handler.setFormatter(logging.Formatter("%(message)s"))
+    setattr(_trace_handler, _TRACE_HANDLER_MARKER, True)
+    _LOGGER.addHandler(_trace_handler)
+_LOGGER.propagate = False
 _SECRET = re.compile(
     r"(?i)\b(password|passwd|token|secret|credential|api[_ -]?key|"
     r"authorization|access[_ -]?key|aws_secret_access_key|"

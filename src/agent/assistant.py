@@ -3,12 +3,14 @@
 from __future__ import annotations
 
 from collections.abc import Callable
+import time
 from typing import Literal
 
 from langgraph.graph import END, START, StateGraph
 
 from src.tools.kubernetes.operations import KubernetesOperationalTools
 
+from .bedrock import BedrockInvocationError
 from .graph import investigate
 from .intake import BedrockIncidentIntake
 from .intent import IntentClassifier
@@ -21,6 +23,7 @@ from .state import (
     InvestigationResult,
     Resource,
 )
+from .tracing import trace_event
 
 Investigator = Callable[..., InvestigationResult]
 
@@ -173,7 +176,27 @@ def run_assistant(
         )
     if selected_resource is not None:
         initial["selected_resource"] = selected_resource
-    result = graph.invoke(initial, config={"recursion_limit": 50})
+    for attempt in range(2):
+        try:
+            result = graph.invoke(initial, config={"recursion_limit": 50})
+            break
+        except BedrockInvocationError as exc:
+            if not exc.retryable or attempt == 1:
+                if exc.retryable:
+                    trace_event(
+                        "assistant.retry_exhausted",
+                        level=40,
+                        attempts=attempt + 1,
+                        failure_type=type(exc).__name__,
+                    )
+                raise
+            trace_event(
+                "assistant.retry_scheduled",
+                failure_type=type(exc).__name__,
+                retry_number=attempt + 1,
+                delay_seconds=5,
+            )
+            time.sleep(5)
     classification = result.get("intent_classification")
     if classification is None:
         raise ValueError("The assistant workflow did not classify the request.")

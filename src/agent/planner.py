@@ -93,7 +93,9 @@ class BedrockPlanner:
                 "previous_tool_calls. If no uncompleted read-only call can help, "
                 "return an empty calls list."
             )
-            with operation_scope(f"planner_correction_iteration_{state['iterations'] + 1}"):
+            with operation_scope(
+                f"planner_correction_iteration_{state['iterations'] + 1}"
+            ):
                 response = self._llm.invoke_json(
                     system_prompt=correction_prompt,
                     payload={
@@ -106,7 +108,12 @@ class BedrockPlanner:
                     output_model=PlannerResponse,
                 )
             try:
-                calls = self._validate_calls(response, state, registered_tools)
+                calls = self._validate_calls(
+                    response,
+                    state,
+                    registered_tools,
+                    suppress_repeated_calls=True,
+                )
                 trace_event(
                     "planner.correction_validated",
                     iteration=state["iterations"] + 1,
@@ -164,6 +171,8 @@ class BedrockPlanner:
         response: PlannerResponse,
         state: InvestigationState,
         registered_tools: dict[str, tuple[str, ...]],
+        *,
+        suppress_repeated_calls: bool = False,
     ) -> list[ToolCall]:
         if len(response.calls) > self._max_calls:
             raise InvalidBedrockResponseError(
@@ -195,6 +204,13 @@ class BedrockPlanner:
                     separators=(",", ":"),
                 )
                 if fingerprint in seen_calls:
+                    if suppress_repeated_calls:
+                        trace_event(
+                            "planner.repeated_call_ignored",
+                            iteration=state["iterations"] + 1,
+                            call=self._call_summaries([call])[0],
+                        )
+                        continue
                     raise ValueError("Tool call repeats an already completed request.")
             except (ValidationError, ValueError, KeyError) as exc:
                 if isinstance(exc, ValueError) and str(exc) == "Tool is not registered.":

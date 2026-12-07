@@ -179,11 +179,18 @@ class StubIntake:
 
 
 class StubIntentClassifier:
-    def __init__(self, classification):
-        self.classification = classification
+    def __init__(self, classifications, calls=None):
+        self.classifications = (
+            classifications
+            if isinstance(classifications, list)
+            else [classifications]
+        )
+        self.calls = calls if calls is not None else []
 
-    def classify(self, _description):
-        return self.classification
+    def classify(self, description):
+        self.calls.append(description)
+        index = min(len(self.calls) - 1, len(self.classifications) - 1)
+        return self.classifications[index]
 
 
 class StubOperationalTools:
@@ -222,24 +229,42 @@ class StubOperationalTools:
         return self._response("list_warning_events", "WarningEventList")
 
 
-def make_runtime(*, preparation=None, planned_calls=None, intent="INCIDENT_INVESTIGATION"):
+def make_runtime(
+    *,
+    preparation=None,
+    planned_calls=None,
+    intent="INCIDENT_INVESTIGATION",
+    followup_intents=None,
+    clarification_question=None,
+    classification_calls=None,
+):
     planned_calls = planned_calls if planned_calls is not None else []
     graph = build_mock_graph(planned_calls)
     intake = StubIntake(preparation or make_preparation())
-    intent_classification = IntentClassification(
-        intent=intent,
-        resource_kind="Pod" if intent == "INCIDENT_INVESTIGATION" else "Cluster",
-        resource_name=None,
-        namespace=APPROVED_NAMESPACE,
-        requested_information=["status"],
-        filters={},
-        confidence="high",
-        rationale="Stub classification.",
-        clarification_question=None,
-    )
+    intent_values = [intent, *(followup_intents or [])]
+    classifications = [
+        IntentClassification(
+            intent=value,
+            resource_kind=(
+                "Pod" if value == "INCIDENT_INVESTIGATION" else "Cluster"
+            ),
+            resource_name=None,
+            namespace=APPROVED_NAMESPACE,
+            requested_information=["status"],
+            filters={},
+            confidence="low" if value == "UNKNOWN" else "high",
+            rationale="Stub classification.",
+            clarification_question=(
+                clarification_question or "Could you clarify your request?"
+                if value == "UNKNOWN"
+                else None
+            ),
+        )
+        for value in intent_values
+    ]
     operational_tools = StubOperationalTools()
     assistant_graph = build_assistant_graph(
-        classifier=StubIntentClassifier(intent_classification),
+        classifier=StubIntentClassifier(classifications, classification_calls),
         intake=intake,
         operational_tools=operational_tools,
         investigation_graph=graph,
@@ -356,6 +381,137 @@ def test_operational_request_renders_status_without_incident_workflow():
     assert "latest_operational_report" in app.session_state
     assert "latest_investigation" not in app.session_state
     assert planner_calls == []
+    assert not app.exception
+
+
+def test_unknown_request_clarification_routes_to_pod_status_and_retains_original():
+    original = "Can you check this?"
+    classifier_calls = []
+    runtime, planner_calls = make_runtime(
+        intent="UNKNOWN",
+        followup_intents=["POD_STATUS"],
+        clarification_question="What infrastructure status do you need?",
+        classification_calls=classifier_calls,
+    )
+    app = main_app_for_runtime(runtime).run()
+    app.text_area[0].set_value(original)
+    app.button[0].click().run()
+
+    assert any(
+        item.value == "What infrastructure status do you need?"
+        for item in app.info
+    )
+    assert [item.label for item in app.text_area] == [
+        "Incident / Operations Description",
+        "Your clarification",
+    ]
+    assert not app.selectbox
+    app.text_area[1].set_value("Show all pod statuses.")
+    app.button[1].click().run()
+
+    combined = f"{original}\n\nClarification: Show all pod statuses."
+    assert classifier_calls == [original, combined]
+    assert app.session_state["clarification_original_request"] == original
+    assert app.session_state["clarification_request"] == combined
+    assert "latest_operational_report" in app.session_state
+    assert "latest_investigation" not in app.session_state
+    assert any(item.value == "Infrastructure Status" for item in app.header)
+    assert planner_calls == []
+    assert not app.exception
+
+
+def test_unknown_request_clarification_routes_to_pod_investigation():
+    original = "Can you look into the frontend?"
+    classifier_calls = []
+    selected = Resource(
+        kind="Pod",
+        namespace=APPROVED_NAMESPACE,
+        name="checkout-123",
+    )
+    runtime, planner_calls = make_runtime(
+        preparation=make_preparation(selected_resource=selected),
+        intent="UNKNOWN",
+        followup_intents=["INCIDENT_INVESTIGATION"],
+        classification_calls=classifier_calls,
+    )
+    app = main_app_for_runtime(runtime).run()
+    app.text_area[0].set_value(original)
+    app.button[0].click().run()
+    app.text_area[1].set_value("The checkout pod is repeatedly restarting.")
+    app.button[1].click().run()
+
+    combined = (
+        f"{original}\n\nClarification: "
+        "The checkout pod is repeatedly restarting."
+    )
+    assert classifier_calls == [original, combined]
+    assert runtime.intake.prepare_calls == 1
+    assert planner_calls[0][0] == combined
+    assert "latest_investigation" in app.session_state
+    assert any(item.value == "Investigation Report" for item in app.header)
+    assert app.session_state["clarification_original_request"] == original
+    assert not app.exception
+
+
+def test_unknown_request_supports_a_second_clarification_round():
+    original = "Can you check this?"
+    classifier_calls = []
+    runtime, _ = make_runtime(
+        intent="UNKNOWN",
+        followup_intents=["UNKNOWN", "POD_STATUS"],
+        clarification_question="What do you want checked?",
+        classification_calls=classifier_calls,
+    )
+    app = main_app_for_runtime(runtime).run()
+    app.text_area[0].set_value(original)
+    app.button[0].click().run()
+
+    app.text_area[1].set_value("I mean Kubernetes workload status.")
+    app.button[1].click().run()
+    assert [item.label for item in app.text_area] == [
+        "Incident / Operations Description",
+        "Your clarification",
+    ]
+    assert app.session_state["clarification_round"] == 1
+    assert any(item.value == "What do you want checked?" for item in app.info)
+
+    app.text_area[1].set_value("Show all pods.")
+    app.button[1].click().run()
+
+    combined = (
+        f"{original}\n\nClarification: I mean Kubernetes workload status."
+        "\n\nClarification: Show all pods."
+    )
+    assert classifier_calls == [
+        original,
+        f"{original}\n\nClarification: I mean Kubernetes workload status.",
+        combined,
+    ]
+    assert app.session_state["clarification_original_request"] == original
+    assert app.session_state["clarification_request"] == combined
+    assert app.session_state["clarification_round"] == 2
+    assert "latest_operational_report" in app.session_state
+    assert not app.exception
+
+
+def test_empty_intent_clarification_is_rejected_without_reclassifying():
+    classifier_calls = []
+    runtime, _ = make_runtime(
+        intent="UNKNOWN",
+        clarification_question="What should I check?",
+        classification_calls=classifier_calls,
+    )
+    app = main_app_for_runtime(runtime).run()
+    app.text_area[0].set_value("Can you check this?")
+    app.button[0].click().run()
+    app.button[1].click().run()
+
+    assert any(
+        "Enter a clarification before submitting." in item.value
+        for item in app.error
+    )
+    assert classifier_calls == ["Can you check this?"]
+    assert app.session_state["clarification_original_request"] == "Can you check this?"
     assert not app.exception
 
 
