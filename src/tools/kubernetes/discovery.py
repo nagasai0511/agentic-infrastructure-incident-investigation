@@ -2,12 +2,15 @@
 
 from __future__ import annotations
 
+import time
+from collections.abc import Callable
 from typing import Any
 
 from kubernetes.client.exceptions import ApiException
 from urllib3.exceptions import HTTPError as Urllib3HTTPError
 
 from src.agent.state import EvidenceResponse, Resource, ResourceCandidate
+from src.agent.tracing import trace_event
 
 from .client import (
     APPROVED_NAMESPACE,
@@ -55,21 +58,60 @@ def discover_kubernetes_resources(
         raise ValueError("Only the approved Kubernetes namespace can be discovered.")
     resolved_api = api or get_kubernetes_api(resolved_settings)
     namespace = resolved_settings.allowed_namespace
+
+    def traced_list(tool_name: str, operation: Callable[[], Any]) -> Any:
+        started = time.perf_counter()
+        trace_event(
+            "kubernetes_discovery.request_sent",
+            tool_name=tool_name,
+            namespace=namespace,
+        )
+        try:
+            result = operation()
+        except Exception as exc:
+            trace_event(
+                "kubernetes_discovery.request_failed",
+                level=40,
+                tool_name=tool_name,
+                namespace=namespace,
+                failure_type=type(exc).__name__,
+                failure_code=getattr(exc, "status", None),
+                elapsed_ms=round((time.perf_counter() - started) * 1000),
+            )
+            raise
+        trace_event(
+            "kubernetes_discovery.response_received",
+            tool_name=tool_name,
+            namespace=namespace,
+            result_count=len(getattr(result, "items", None) or []),
+            elapsed_ms=round((time.perf_counter() - started) * 1000),
+        )
+        return result
+
     try:
-        pods = resolved_api.core_v1.list_namespaced_pod(
-            namespace=namespace,
-            limit=_MAX_PODS,
-            _request_timeout=resolved_settings.request_timeout,
+        pods = traced_list(
+            "list_namespaced_pod",
+            lambda: resolved_api.core_v1.list_namespaced_pod(
+                namespace=namespace,
+                limit=_MAX_PODS,
+                _request_timeout=resolved_settings.request_timeout,
+            ),
         ).items
-        deployments = resolved_api.apps_v1.list_namespaced_deployment(
-            namespace=namespace,
-            limit=_MAX_DEPLOYMENTS,
-            _request_timeout=resolved_settings.request_timeout,
+        deployments = traced_list(
+            "list_namespaced_deployment",
+            lambda: resolved_api.apps_v1.list_namespaced_deployment(
+                namespace=namespace,
+                limit=_MAX_DEPLOYMENTS,
+                _request_timeout=resolved_settings.request_timeout,
+            ),
         ).items
-        events = resolved_api.core_v1.list_namespaced_event(
-            namespace=namespace,
-            limit=resolved_settings.max_events,
-            _request_timeout=resolved_settings.request_timeout,
+        events = traced_list(
+            "list_namespaced_event",
+            lambda: resolved_api.core_v1.list_namespaced_event(
+                namespace=namespace,
+                limit=resolved_settings.max_events,
+                _request_timeout=resolved_settings.request_timeout,
+            ),
         ).items
     except ApiException as exc:
         code, message = _api_error_details(exc)

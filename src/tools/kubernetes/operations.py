@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import time
 from datetime import datetime, timezone
 from typing import Any, Callable
 
@@ -9,6 +10,7 @@ from kubernetes.client.exceptions import ApiException
 from urllib3.exceptions import HTTPError as Urllib3HTTPError
 
 from src.agent.state import EvidenceError, EvidenceResponse, Resource
+from src.agent.tracing import fingerprint, trace_event
 
 from .client import APPROVED_NAMESPACE, KubernetesAPI, KubernetesSettings
 from .tools import _api_error_details, _iso_utc, _network_error_details, _redact_text
@@ -60,17 +62,63 @@ class KubernetesOperationalTools:
         resource: Resource,
         operation: Callable[[], dict[str, Any]],
     ) -> EvidenceResponse:
+        started = time.perf_counter()
+        trace_event(
+            "kubernetes_tool.request_sent",
+            tool_name=tool_name,
+            resource_kind=resource.kind,
+            resource_name=resource.name,
+            namespace=resource.namespace,
+        )
         try:
-            return self._response(tool_name, resource, evidence=operation())
+            result = self._response(tool_name, resource, evidence=operation())
         except ApiException as exc:
             code, message = _api_error_details(exc)
         except (Urllib3HTTPError, OSError, TimeoutError) as exc:
             code, message = _network_error_details(exc)
-        return self._response(
+        except Exception as exc:
+            trace_event(
+                "kubernetes_tool.request_failed",
+                level=40,
+                tool_name=tool_name,
+                resource_kind=resource.kind,
+                resource_name=resource.name,
+                namespace=resource.namespace,
+                failure_type=type(exc).__name__,
+                elapsed_ms=round((time.perf_counter() - started) * 1000),
+            )
+            raise
+        else:
+            trace_event(
+                "kubernetes_tool.response_received",
+                tool_name=tool_name,
+                resource_kind=resource.kind,
+                resource_name=resource.name,
+                namespace=resource.namespace,
+                status=result.status,
+                evidence_keys=sorted(str(key) for key in result.evidence.keys())[:50],
+                evidence_sha256=fingerprint(result.model_dump_json()),
+                elapsed_ms=round((time.perf_counter() - started) * 1000),
+            )
+            return result
+        result = self._response(
             tool_name,
             resource,
             error=EvidenceError(code=code, message=message),
         )
+        trace_event(
+            "kubernetes_tool.response_received",
+            level=40,
+            tool_name=tool_name,
+            resource_kind=resource.kind,
+            resource_name=resource.name,
+            namespace=resource.namespace,
+            status=result.status,
+            error_code=code,
+            evidence_sha256=fingerprint(result.model_dump_json()),
+            elapsed_ms=round((time.perf_counter() - started) * 1000),
+        )
+        return result
 
     @staticmethod
     def _ready(status: Any) -> bool:
