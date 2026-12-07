@@ -1,0 +1,23 @@
+[Unit]
+Description=Agentic Infrastructure Incident Investigator (Streamlit)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=azureuser
+Group=azureuser
+WorkingDirectory=/home/azureuser/app/agentic-infrastructure-incident-investigation
+EnvironmentFile=/home/azureuser/app/agentic-infrastructure-incident-investigation/.env
+Environment=LANGSMITH_TRACING=false
+Environment=PYTHONUNBUFFERED=1
+Environment=BEDROCK_MAX_RETRIES=5
+UMask=0077
+ExecStartPre=/usr/bin/bash /home/azureuser/subash/agentic-infrastructure-incident-investigation/deploy/sync-app.sh
+ExecStart=/home/azureuser/app/agentic-infrastructure-incident-investigation/.venv/bin/python -m streamlit run src/ui/streamlit_app.py --server.address=0.0.0.0 --server.port=8501 --server.headless=true
+Restart=on-failure
+RestartSec=5
+TimeoutStopSec=20
+
+[Install]
+WantedBy=multi-user.target

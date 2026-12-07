@@ -1,6 +1,7 @@
 """Bedrock-backed analyst callback for structured assessments."""
 
 import json
+import logging
 import re
 from typing import Any
 
@@ -20,6 +21,7 @@ _MAX_LOG_CHARS = 800
 _MAX_MESSAGE_CHARS = 400
 _MAX_EVIDENCE_POINTERS = 128
 _MAX_EVIDENCE_POINTER_DEPTH = 8
+LOGGER = logging.getLogger(__name__)
 
 
 class _InvalidEvidencePointerError(InvalidBedrockResponseError):
@@ -32,6 +34,14 @@ class _UnsupportedDiagnosticClaimError(InvalidBedrockResponseError):
 
 class _InsufficientContradictionEvidenceError(InvalidBedrockResponseError):
     """A contradiction lacks two distinct successful evidence records."""
+
+
+class _UnsupportedContradictionEvidenceError(InvalidBedrockResponseError):
+    """A contradiction cites missing or unsuccessful live evidence."""
+
+
+class _UnsupportedRecommendationEvidenceError(InvalidBedrockResponseError):
+    """A recommendation cites missing or unsuccessful live evidence."""
 
 
 _DIAGNOSTIC_MARKERS: tuple[tuple[re.Pattern[str], re.Pattern[str]], ...] = (
@@ -101,6 +111,26 @@ class BedrockAnalyst:
         self._llm = llm
 
     def __call__(self, state: InvestigationState) -> Assessment:
+        try:
+            return self._assess(state)
+        except _UnsupportedDiagnosticClaimError:
+            LOGGER.warning(
+                "Bedrock analyst omitted an unsupported diagnosis after correction."
+            )
+            return Assessment(
+                confirmed_facts=[],
+                probable_causes=[],
+                assumptions=[],
+                missing_information=[
+                    "Bedrock's diagnostic claim could not be validated against "
+                    "successful live evidence after one correction attempt."
+                ],
+                contradictions=[],
+                recommendations=[],
+                confidence="insufficient",
+            )
+
+    def _assess(self, state: InvestigationState) -> Assessment:
         evidence = [
             item.model_copy(
                 update={
@@ -158,20 +188,40 @@ class BedrockAnalyst:
             _InvalidEvidencePointerError,
             _UnsupportedDiagnosticClaimError,
             _InsufficientContradictionEvidenceError,
+            _UnsupportedContradictionEvidenceError,
+            _UnsupportedRecommendationEvidenceError,
         ) as exc:
-            correction_guidance = (
-                "For a contradiction, cite at least two distinct successful live "
-                "evidence record indexes that conflict; two fields from one record "
-                "are not sufficient. Omit a contradiction if the supplied records "
-                "do not support one."
-                if isinstance(exc, _InsufficientContradictionEvidenceError)
-                else "Every diagnostic claim must be supported by the exact cited "
-                "evidence. Cite the field that explicitly shows the diagnostic "
-                "reason; a restart count alone does not establish CrashLoopBackOff."
-                if isinstance(exc, _UnsupportedDiagnosticClaimError)
-                else "Use only keys and list indexes present in "
-                "valid_evidence_pointers for that record; do not guess paths."
-            )
+            if isinstance(
+                exc,
+                (
+                    _InsufficientContradictionEvidenceError,
+                    _UnsupportedContradictionEvidenceError,
+                ),
+            ):
+                correction_guidance = (
+                    "Every contradiction must cite at least two distinct successful "
+                    "live evidence records. Do not cite an unsuccessful or missing "
+                    "record. Omit the contradiction if the supplied evidence does not "
+                    "support it."
+                )
+            elif isinstance(exc, _UnsupportedRecommendationEvidenceError):
+                correction_guidance = (
+                    "Every recommendation must cite successful live evidence or "
+                    "retrieved knowledge. Do not cite an unsuccessful or missing "
+                    "evidence record. Omit the recommendation if no valid support "
+                    "exists."
+                )
+            elif isinstance(exc, _UnsupportedDiagnosticClaimError):
+                correction_guidance = (
+                    "Every diagnostic claim must be supported by the exact cited "
+                    "evidence. Cite the field that explicitly shows the diagnostic "
+                    "reason; a restart count alone does not establish CrashLoopBackOff."
+                )
+            else:
+                correction_guidance = (
+                    "Use only keys and list indexes present in "
+                    "valid_evidence_pointers for that record; do not guess paths."
+                )
             correction_prompt = (
                 ANALYSIS_PROMPT
                 + "\nYour previous assessment failed evidence validation: "
@@ -200,30 +250,11 @@ class BedrockAnalyst:
                 },
                 output_model=Assessment,
             )
-            try:
-                self._validate_evidence_support(assessment, evidence, knowledge)
-            except (
-                _InvalidEvidencePointerError,
-                _UnsupportedDiagnosticClaimError,
-                _InsufficientContradictionEvidenceError,
-            ) as exc:
-                if isinstance(exc, _UnsupportedDiagnosticClaimError):
-                    assessment = self._omit_unsupported_diagnostic_findings(
-                        assessment,
-                        evidence,
-                    )
-                    self._validate_evidence_support(assessment, evidence, knowledge)
-                elif isinstance(exc, _InsufficientContradictionEvidenceError):
-                    assessment = self._omit_unsupported_contradictions(
-                        assessment,
-                        evidence,
-                    )
-                    self._validate_evidence_support(assessment, evidence, knowledge)
-                else:
-                    detail = "JSON pointer remained invalid after one correction attempt."
-                    raise InvalidBedrockResponseError(
-                        f"Bedrock assessment {detail}"
-                    ) from exc
+            assessment = self._validate_corrected_assessment(
+                assessment,
+                evidence,
+                knowledge,
+            )
         assessment = self._remap_references(
             assessment,
             evidence_count=len(evidence),
@@ -234,23 +265,63 @@ class BedrockAnalyst:
         return assessment
 
     @staticmethod
+    def _validate_corrected_assessment(
+        assessment: Assessment,
+        evidence: list[Any],
+        knowledge: list[Any],
+    ) -> Assessment:
+        """Validate a corrected response, omitting unsupported sections safely."""
+
+        while True:
+            try:
+                BedrockAnalyst._validate_evidence_support(
+                    assessment,
+                    evidence,
+                    knowledge,
+                )
+                return assessment
+            except _UnsupportedDiagnosticClaimError:
+                assessment = BedrockAnalyst._omit_unsupported_diagnostic_findings(
+                    assessment,
+                    evidence,
+                )
+            except (
+                _InsufficientContradictionEvidenceError,
+                _UnsupportedContradictionEvidenceError,
+            ):
+                assessment = BedrockAnalyst._omit_unsupported_contradictions(
+                    assessment,
+                    evidence,
+                )
+            except _UnsupportedRecommendationEvidenceError:
+                assessment = BedrockAnalyst._omit_unsupported_recommendations(
+                    assessment
+                )
+            except _InvalidEvidencePointerError as exc:
+                raise InvalidBedrockResponseError(
+                    "Bedrock assessment JSON pointer remained invalid after one "
+                    "correction attempt."
+                ) from exc
+
+    @staticmethod
     def _omit_unsupported_diagnostic_findings(
         assessment: Assessment,
         evidence: list[Any],
     ) -> Assessment:
         """Return an insufficient assessment if the correction repeats a diagnosis."""
         del evidence  # The validator already established that at least one claim failed.
-        missing = (
-            "Live evidence did not confirm one or more diagnostic claims. "
-            "Verify the relevant pod or deployment condition before assigning a cause."
-        )
+        missing = [
+            "Bedrock's diagnostic claim could not be validated against successful "
+            "live evidence after one correction attempt.",
+            "Verify the relevant pod or deployment condition before assigning a cause.",
+        ]
         return assessment.model_copy(
             update={
                 "confirmed_facts": [],
                 "probable_causes": [],
                 "recommendations": [],
                 "missing_information": list(dict.fromkeys(
-                    [*assessment.missing_information, missing]
+                    [*assessment.missing_information, *missing]
                 )),
                 "confidence": "insufficient",
             }
@@ -266,14 +337,7 @@ class BedrockAnalyst:
         valid = [
             item
             for item in assessment.contradictions
-            if len(
-                {
-                    ref.evidence_index
-                    for ref in item.evidence_refs
-                    if evidence[ref.evidence_index].status == "success"
-                }
-            )
-            >= 2
+            if BedrockAnalyst._contradiction_has_valid_evidence(item, evidence)
         ]
         if len(valid) == len(assessment.contradictions):
             raise InvalidBedrockResponseError(
@@ -294,6 +358,51 @@ class BedrockAnalyst:
                     if assessment.confidence == "insufficient"
                     else "low"
                 ),
+            }
+        )
+
+    @staticmethod
+    def _contradiction_has_valid_evidence(
+        contradiction: Any,
+        evidence: list[Any],
+    ) -> bool:
+        successful_refs = set()
+        for ref in contradiction.evidence_refs:
+            if (
+                not 0 <= ref.evidence_index < len(evidence)
+                or evidence[ref.evidence_index].status != "success"
+            ):
+                return False
+            if ref.json_pointer:
+                try:
+                    BedrockAnalyst._resolve_pointer(
+                        evidence[ref.evidence_index].evidence,
+                        ref.json_pointer,
+                    )
+                except InvalidBedrockResponseError:
+                    return False
+            successful_refs.add(ref.evidence_index)
+        return len(successful_refs) >= 2
+
+    @staticmethod
+    def _omit_unsupported_recommendations(
+        assessment: Assessment,
+    ) -> Assessment:
+        """Omit recommendations after their corrected citations still fail."""
+        missing = (
+            "Bedrock recommendations did not cite successful live evidence or "
+            "retrieved knowledge; no recommendations were returned."
+        )
+        confidence = (
+            "low" if assessment.confidence in {"high", "medium"} else assessment.confidence
+        )
+        return assessment.model_copy(
+            update={
+                "recommendations": [],
+                "missing_information": list(
+                    dict.fromkeys([*assessment.missing_information, missing])
+                ),
+                "confidence": confidence,
             }
         )
 
@@ -459,7 +568,7 @@ class BedrockAnalyst:
                     "Bedrock returned an empty recommendation."
                 )
             if not recommendation.evidence_refs and not recommendation.knowledge_refs:
-                raise InvalidBedrockResponseError(
+                raise _UnsupportedRecommendationEvidenceError(
                     "Bedrock recommendation has no evidence or knowledge citation."
                 )
             for ref in recommendation.evidence_refs:
@@ -467,7 +576,7 @@ class BedrockAnalyst:
                     not 0 <= ref.evidence_index < len(evidence)
                     or evidence[ref.evidence_index].status != "success"
                 ):
-                    raise InvalidBedrockResponseError(
+                    raise _UnsupportedRecommendationEvidenceError(
                         "Bedrock recommendation cited unsuccessful or missing evidence."
                     )
                 if ref.json_pointer:
@@ -477,7 +586,7 @@ class BedrockAnalyst:
                     )
             for index in recommendation.knowledge_refs:
                 if not 0 <= index < len(knowledge):
-                    raise InvalidBedrockResponseError(
+                    raise _UnsupportedRecommendationEvidenceError(
                         "Bedrock recommendation cited missing knowledge."
                     )
         for contradiction in assessment.contradictions:
@@ -491,7 +600,7 @@ class BedrockAnalyst:
                     not 0 <= ref.evidence_index < len(evidence)
                     or evidence[ref.evidence_index].status != "success"
                 ):
-                    raise InvalidBedrockResponseError(
+                    raise _UnsupportedContradictionEvidenceError(
                         "Bedrock contradictions must cite successful live evidence."
                     )
                 if ref.json_pointer:
