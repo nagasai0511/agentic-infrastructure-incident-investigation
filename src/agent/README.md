@@ -55,17 +55,18 @@ and `bedrock:InvokeModel` for the selected model or inference profile.
 The client uses `ChatBedrockConverse`, deterministic temperature by default,
 configured output limits, request timeouts, and bounded SDK retries. Responses
 are parsed as JSON and validated against existing Pydantic schemas. Truncated,
-malformed, incomplete, out-of-range or unsupported diagnostic output fails
-explicitly rather than producing a successful assessment. No other LLM provider
+malformed, incomplete, or out-of-range output fails explicitly rather than
+producing a successful assessment. No other LLM provider
 or automatic provider fallback is implemented.
 The required output JSON schema is included in the trusted system message;
 malformed output is rejected rather than silently repaired. An assessment with
-an invalid evidence JSON pointer, unsupported diagnostic claim, or
-insufficiently cited contradiction receives one bounded correction attempt.
+an invalid evidence JSON pointer, unsupported diagnostic claim, invalid
+recommendation citation, or unsupported contradiction receives one bounded
+correction attempt.
 The model receives a bounded list of valid pointers for successful evidence
-records. If a corrected diagnosis or contradiction remains unsupported, it is
-omitted and the missing evidence is reported with low or insufficient
-confidence. Invalid pointers still fail explicitly.
+records. If a corrected diagnosis, recommendation, or contradiction remains
+unsupported, it is omitted and the missing evidence is reported with low or
+insufficient confidence. Invalid pointers still fail explicitly.
 
 To send a minimal connectivity request (no incident or cluster data) to AWS:
 

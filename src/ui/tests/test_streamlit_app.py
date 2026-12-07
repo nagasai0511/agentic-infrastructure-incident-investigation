@@ -360,6 +360,97 @@ def test_ambiguous_resource_prompts_and_resumes_with_original_description():
     assert not app.exception
 
 
+def test_run_investigation_retries_once_after_bedrock_validation_error(monkeypatch):
+    from src.agent.bedrock import InvalidBedrockResponseError
+    from src.ui import streamlit_app
+
+    monkeypatch.setattr(streamlit_app.time, "sleep", lambda _seconds: None)
+    runtime, _ = make_runtime()
+    preparation = make_preparation()
+    resource = Resource(kind="Pod", namespace=APPROVED_NAMESPACE, name="checkout")
+    calls = []
+
+    def fail_once(*_args, **_kwargs):
+        calls.append(True)
+        if len(calls) == 1:
+            raise InvalidBedrockResponseError("invalid model assessment")
+        return make_result()
+
+    result = run_investigation(
+        runtime,
+        preparation=preparation,
+        resource=resource,
+        investigator=fail_once,
+    )
+
+    assert len(calls) == 2
+    assert result.assessment.confidence == "insufficient"
+
+
+def test_run_investigation_backs_off_once_after_bedrock_throttling(monkeypatch):
+    from src.agent.bedrock import BedrockInvocationError
+    from src.ui import streamlit_app
+
+    runtime, _ = make_runtime()
+    preparation = make_preparation()
+    resource = Resource(kind="Pod", namespace=APPROVED_NAMESPACE, name="checkout")
+    calls = []
+    delays = []
+
+    def throttle_once(*_args, **_kwargs):
+        calls.append(True)
+        if len(calls) == 1:
+            raise BedrockInvocationError("throttled", retryable=True)
+        return make_result()
+
+    monkeypatch.setattr(streamlit_app.time, "sleep", delays.append)
+    result = run_investigation(
+        runtime,
+        preparation=preparation,
+        resource=resource,
+        investigator=throttle_once,
+    )
+
+    assert len(calls) == 2
+    assert delays == [5]
+    assert result.assessment.confidence == "insufficient"
+
+
+def test_run_investigation_retries_once_after_unsupported_diagnostic_fallback(
+    monkeypatch,
+):
+    from src.ui import streamlit_app
+    from src.ui.streamlit_app import _DIAGNOSTIC_VALIDATION_GAP
+
+    monkeypatch.setattr(streamlit_app.time, "sleep", lambda _seconds: None)
+    runtime, _ = make_runtime()
+    preparation = make_preparation()
+    resource = Resource(kind="Pod", namespace=APPROVED_NAMESPACE, name="checkout")
+    first_result = make_result()
+    first_result = first_result.model_copy(
+        update={
+            "assessment": first_result.assessment.model_copy(
+                update={"missing_information": [_DIAGNOSTIC_VALIDATION_GAP]}
+            )
+        }
+    )
+    calls = []
+
+    def fallback_once(*_args, **_kwargs):
+        calls.append(True)
+        return first_result if len(calls) == 1 else make_result()
+
+    result = run_investigation(
+        runtime,
+        preparation=preparation,
+        resource=resource,
+        investigator=fallback_once,
+    )
+
+    assert len(calls) == 2
+    assert _DIAGNOSTIC_VALIDATION_GAP not in result.assessment.missing_information
+
+
 def test_no_discovered_resources_offers_manual_resource_fallback():
     preparation = make_preparation(candidates=[])
     runtime, planner_calls = make_runtime(preparation=preparation)

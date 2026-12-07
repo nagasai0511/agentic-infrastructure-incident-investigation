@@ -46,6 +46,10 @@ class BedrockConfigurationError(BedrockError):
 class BedrockInvocationError(BedrockError):
     """The Bedrock request could not be completed."""
 
+    def __init__(self, message: str, *, retryable: bool = False) -> None:
+        super().__init__(message)
+        self.retryable = retryable
+
 
 class InvalidBedrockResponseError(BedrockError):
     """Bedrock returned content that did not match the required schema."""
@@ -307,7 +311,8 @@ class BedrockLLM:
                     "available in AWS_REGION."
                 ) from exc
             raise BedrockInvocationError(
-                f"Bedrock request failed ({code}); check service status and retry limits."
+                f"Bedrock request failed ({code}); check service status and retry limits.",
+                retryable=code in {"ThrottlingException", "TooManyRequestsException"},
             ) from exc
         except BotoCoreError as exc:
             raise BedrockInvocationError(

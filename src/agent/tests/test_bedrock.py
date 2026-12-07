@@ -8,7 +8,7 @@ import pytest
 from botocore.exceptions import ClientError, NoCredentialsError
 from pydantic import BaseModel
 
-from src.agent.analyst import BedrockAnalyst
+from src.agent.analyst import BedrockAnalyst, _UnsupportedDiagnosticClaimError
 from src.agent.application import build_bedrock_graph
 from src.agent.bedrock import (
     BedrockConfigurationError,
@@ -348,6 +348,8 @@ def test_aws_errors_are_sanitized_and_never_return_success(code, error_type):
             output_model=StatusResponse,
         )
     assert secret_detail not in str(raised.value)
+    if code == "ThrottlingException":
+        assert raised.value.retryable is True
 
 
 def test_missing_sdk_credentials_raise_configuration_error():
@@ -487,47 +489,45 @@ def parsed_kube_response(tool_name, evidence):
 
 
 @pytest.mark.parametrize(
-    ("statement", "reason", "error"),
+    ("statement", "reason"),
     [
         (
             "The image is unavailable because registry credentials are invalid.",
             "ImagePullBackOff",
-            "diagnostic claim",
         ),
         (
             "The image does not exist in the registry.",
             "ImagePullBackOff",
-            "diagnostic claim",
         ),
     ],
 )
-def test_analyst_rejects_specific_unsupported_diagnostic_causes(
+def test_analyst_omits_specific_unsupported_diagnostic_causes_after_retry(
     statement, reason, error
 ):
-    model = SequenceChatModel(
-        [
-            assessment_json(
-                causes=[
-                    {
-                        "statement": statement,
-                        "evidence_refs": [
-                            {"evidence_index": 0, "json_pointer": "/reason"}
-                        ],
-                        "knowledge_refs": [],
-                    }
+    invalid_assessment = assessment_json(
+        causes=[
+            {
+                "statement": statement,
+                "evidence_refs": [
+                    {"evidence_index": 0, "json_pointer": "/reason"}
                 ],
-                confidence="medium",
-            )
-        ]
+                "knowledge_refs": [],
+            }
+        ],
+        confidence="medium",
     )
+    model = SequenceChatModel([invalid_assessment, invalid_assessment])
     investigation_state = state(
         evidence=[
             parsed_kube_response("get_pod_details", {"reason": reason})
         ]
     )
 
-    with pytest.raises(InvalidBedrockResponseError, match=error):
-        BedrockAnalyst(BedrockLLM(model))(investigation_state)
+    result = BedrockAnalyst(BedrockLLM(model))(investigation_state)
+
+    assert len(model.messages) == 2
+    assert not result.probable_causes
+    assert result.confidence == "insufficient"
 
 
 def test_analyst_accepts_diagnostic_cause_supported_by_cited_evidence():
@@ -718,7 +718,26 @@ def test_analyst_returns_insufficient_result_when_diagnostic_retry_still_fails()
     assert result.probable_causes == []
     assert result.recommendations == []
     assert result.confidence == "insufficient"
-    assert any("Live evidence did not confirm" in item for item in result.missing_information)
+    assert any("could not be validated" in item for item in result.missing_information)
+
+
+def test_analyst_boundary_returns_insufficient_if_diagnostic_error_escapes_recovery(
+    monkeypatch,
+):
+    analyst = BedrockAnalyst(BedrockLLM(SequenceChatModel([])))
+
+    def fail_assessment(_state):
+        raise _UnsupportedDiagnosticClaimError("unsupported diagnostic")
+
+    monkeypatch.setattr(analyst, "_assess", fail_assessment)
+
+    result = analyst(state())
+
+    assert result.confidence == "insufficient"
+    assert result.confirmed_facts == []
+    assert result.probable_causes == []
+    assert result.recommendations == []
+    assert "could not be validated" in result.missing_information[0]
 
 
 def test_analyst_omits_contradiction_without_two_distinct_evidence_records():
@@ -749,6 +768,68 @@ def test_analyst_omits_contradiction_without_two_distinct_evidence_records():
     assert result.confidence == "low"
     assert any(
         "could not be verified across two distinct" in item
+        for item in result.missing_information
+    )
+
+
+def test_analyst_omits_contradiction_citing_unsuccessful_evidence_after_retry():
+    unsupported = assessment_json(
+        contradictions=[
+            {
+                "description": "Pod status conflicts with a pod event.",
+                "evidence_refs": [
+                    {"evidence_index": 0, "json_pointer": "/ready"},
+                    {"evidence_index": 1, "json_pointer": "/ready"},
+                ],
+            }
+        ],
+        confidence="medium",
+    )
+    model = SequenceChatModel([unsupported, unsupported])
+    failed = parsed_kube_response("get_pod_events", {"ready": False}).model_copy(
+        update={"status": "insufficient"}
+    )
+    investigation_state = state(
+        evidence=[
+            parsed_kube_response("get_pod_details", {"ready": True}),
+            failed,
+        ]
+    )
+
+    result = BedrockAnalyst(BedrockLLM(model))(investigation_state)
+
+    assert len(model.messages) == 2
+    assert result.contradictions == []
+    assert result.confidence == "low"
+    assert any("could not be verified" in item for item in result.missing_information)
+
+
+def test_analyst_omits_recommendation_citing_unsuccessful_evidence_after_retry():
+    unsupported = assessment_json(
+        recommendations=[
+            {
+                "action": "Review the events for scheduling errors.",
+                "evidence_refs": [
+                    {"evidence_index": 0, "json_pointer": "/reason"}
+                ],
+                "knowledge_refs": [],
+            }
+        ],
+        confidence="medium",
+    )
+    model = SequenceChatModel([unsupported, unsupported])
+    failed = parsed_kube_response(
+        "get_pod_events", {"reason": "Unavailable"}
+    ).model_copy(update={"status": "error"})
+    investigation_state = state(evidence=[failed])
+
+    result = BedrockAnalyst(BedrockLLM(model))(investigation_state)
+
+    assert len(model.messages) == 2
+    assert result.recommendations == []
+    assert result.confidence == "low"
+    assert any(
+        "no recommendations were returned" in item
         for item in result.missing_information
     )
 

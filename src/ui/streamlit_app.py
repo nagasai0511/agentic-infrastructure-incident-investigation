@@ -2,6 +2,7 @@
 
 import logging
 import sys
+import time
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Callable
@@ -17,6 +18,7 @@ from src.agent.application import build_bedrock_graph, build_bedrock_intake
 from src.agent.bedrock import (
     BedrockConfigurationError,
     BedrockError,
+    BedrockInvocationError,
     BedrockLLM,
     InvalidBedrockResponseError,
     BedrockSettings,
@@ -45,6 +47,10 @@ RAG_DATABASE = PROJECT_ROOT / "src" / "rag" / "db"
 _REMINDER = (
     "These findings are AI-generated recommendations. Review the evidence and "
     "validate the suggested actions before making infrastructure changes."
+)
+_DIAGNOSTIC_VALIDATION_GAP = (
+    "Bedrock's diagnostic claim could not be validated against successful live "
+    "evidence after one correction attempt."
 )
 
 
@@ -87,12 +93,50 @@ def run_investigation(
 ) -> InvestigationResult:
     if resource.namespace != runtime.allowed_namespace:
         raise ValueError("Only the configured Kubernetes namespace is allowed.")
-    return investigator(
-        runtime.graph,
-        incident_description=preparation.incident_description,
-        affected_resource=resource,
-        incident_classification=preparation.classification,
-    )
+    validation_retry_used = False
+    throttling_retry_used = False
+    for _attempt in range(3):
+        try:
+            result = investigator(
+                runtime.graph,
+                incident_description=preparation.incident_description,
+                affected_resource=resource,
+                incident_classification=preparation.classification,
+            )
+        except InvalidBedrockResponseError as error:
+            if validation_retry_used:
+                raise
+            validation_retry_used = True
+            LOGGER.warning(
+                "Bedrock investigation failed response validation (%s); "
+                "retrying once after a short delay.",
+                type(error).__name__,
+            )
+            time.sleep(2)
+            continue
+        except BedrockInvocationError as error:
+            if not error.retryable or throttling_retry_used:
+                raise
+            throttling_retry_used = True
+            LOGGER.warning(
+                "Bedrock throttled an investigation request; retrying once after backoff."
+            )
+            time.sleep(5)
+            continue
+
+        if (
+            not validation_retry_used
+            and _DIAGNOSTIC_VALIDATION_GAP in result.assessment.missing_information
+        ):
+            validation_retry_used = True
+            LOGGER.warning(
+                "Bedrock assessment could not validate a diagnostic claim; "
+                "retrying the investigation once after a short delay."
+            )
+            time.sleep(2)
+            continue
+        return result
+    raise RuntimeError("Investigation retry loop ended unexpectedly.")
 
 
 def _citation_labels(

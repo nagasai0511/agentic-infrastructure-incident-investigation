@@ -62,6 +62,9 @@ project imports also work when Streamlit is launched from a different working
 directory.
 
 Open the local URL printed by Streamlit (normally `http://localhost:8501`).
+For persistent service deployment in the dedicated `/home/azureuser/app`
+directory, see [deploy/README.md](deploy/README.md). The service binds port
+8501 on all interfaces and starts automatically at boot.
 Backend clients are cached for the Streamlit process; investigation results
 are kept only in the current browser session and are not cached across runs.
 If identification is ambiguous, the original description and classification
@@ -69,6 +72,11 @@ are retained while the user selects a discovered pod/deployment or enters a
 name for read-only verification. Classification and resource selection are
 provisional; the investigation report is based on collected live evidence and
 still requires engineer review.
+The UI retries the complete read-only investigation once after a Bedrock
+response-validation failure or an unsupported diagnostic claim. A separate,
+delayed retry is allowed for explicit Bedrock throttling, so the maximum is
+three full attempts. If validation still fails, the app shows an
+insufficient-evidence assessment or the resulting safe error.
 The LangGraph backend does not currently expose per-stage progress events, so
 the UI reports the overall running state rather than inventing stage updates.
 
