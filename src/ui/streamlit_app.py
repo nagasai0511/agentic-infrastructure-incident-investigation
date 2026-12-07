@@ -200,6 +200,85 @@ def _render_items(title: str, items: list[str]) -> None:
         st.text(f"• {item}")
 
 
+def _fallback_diagnostic_steps(
+    result: InvestigationResult,
+) -> list[tuple[str, str, list[str]]]:
+    """Build bounded read-only checks when the analyst has no supported actions."""
+    resource = result.affected_resource
+    if resource is None:
+        return []
+
+    evidence_labels: dict[str, list[str]] = {}
+    for index, evidence in enumerate(result.evidence, start=1):
+        evidence_labels.setdefault(evidence.tool_name, []).append(
+            f"Evidence {index}: {evidence.tool_name} ({evidence.status})"
+        )
+
+    gaps = [item.casefold() for item in result.assessment.missing_information]
+    steps: list[tuple[str, str, list[str]]] = []
+    if resource.kind == "Pod":
+        steps.append(
+            (
+                "Inspect the pod's last termination reason, exit code, restart count, "
+                "and probe state.",
+                f"kubectl describe pod {resource.name} -n {resource.namespace}",
+                evidence_labels.get("get_pod_details", []),
+            )
+        )
+        if any("previous" in gap or "container logs" in gap for gap in gaps):
+            steps.append(
+                (
+                    "Read logs from the previous container termination.",
+                    "kubectl logs "
+                    f"{resource.name} -n {resource.namespace} "
+                    "--previous --all-containers=true --tail=100",
+                    evidence_labels.get("get_container_logs", []),
+                )
+            )
+        events = next(
+            (
+                item
+                for item in result.evidence
+                if item.tool_name == "get_pod_events"
+            ),
+            None,
+        )
+        if events is None or events.status != "success" or any(
+            "event" in gap for gap in gaps
+        ):
+            steps.append(
+                (
+                    "Check recent events for this pod. If none are returned, verify "
+                    "event availability and read access in the namespace.",
+                    "kubectl get events "
+                    f"-n {resource.namespace} "
+                    f"--field-selector involvedObject.name={resource.name} "
+                    "--sort-by=.lastTimestamp",
+                    evidence_labels.get("get_pod_events", []),
+                )
+            )
+    elif resource.kind == "Deployment":
+        steps.extend(
+            [
+                (
+                    "Inspect rollout conditions and replica counts.",
+                    f"kubectl describe deployment {resource.name} "
+                    f"-n {resource.namespace}",
+                    evidence_labels.get("get_deployment_details", []),
+                ),
+                (
+                    "Check recent events for this deployment.",
+                    "kubectl get events "
+                    f"-n {resource.namespace} "
+                    f"--field-selector involvedObject.name={resource.name} "
+                    "--sort-by=.lastTimestamp",
+                    evidence_labels.get("get_pod_events", []),
+                ),
+            ]
+        )
+    return steps
+
+
 def render_report(result: InvestigationResult, incident_type: str) -> None:
     st.header("Investigation Report")
     resource = result.affected_resource
@@ -219,20 +298,41 @@ def render_report(result: InvestigationResult, incident_type: str) -> None:
     assessment = result.assessment
     st.subheader("Diagnostic Steps")
     if not assessment.recommendations:
-        st.caption("No recommendations were reported.")
-    for recommendation in assessment.recommendations:
-        st.text(f"• {recommendation.action}")
-        st.caption(
-            _citation_labels(
-                recommendation.evidence_refs,
-                recommendation.knowledge_refs,
-                result,
+        steps = _fallback_diagnostic_steps(result)
+        if steps:
+            st.caption(
+                "No evidence-supported recommendations were returned. These "
+                "read-only checks target the missing evidence; they are not a "
+                "confirmed diagnosis or fix."
             )
-        )
+            for action, command, sources in steps:
+                st.text(f"• {action}")
+                st.code(command, language="bash")
+                if sources:
+                    st.caption("Based on: " + "; ".join(sources))
+        else:
+            st.caption(
+                "No supported recommendation or resource-specific diagnostic "
+                "check is available. Confirm the affected resource and evidence "
+                "before assigning a cause."
+            )
+    else:
+        for recommendation in assessment.recommendations:
+            st.text(f"• {recommendation.action}")
+            st.caption(
+                _citation_labels(
+                    recommendation.evidence_refs,
+                    recommendation.knowledge_refs,
+                    result,
+                )
+            )
 
     st.subheader("Confirmed Facts")
     if not assessment.confirmed_facts:
-        st.caption("No confirmed facts were reported.")
+        st.caption(
+            "No successful live evidence supported a confirmed fact after "
+            "validation; the incident description alone is not proof."
+        )
     for finding in assessment.confirmed_facts:
         st.text(f"• {finding.statement}")
         st.caption(
