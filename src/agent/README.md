@@ -114,8 +114,9 @@ incident description. The tests provide complete mock usage examples.
 
 The planner returns `ToolCall` objects; the registry validates the tool name,
 namespace, arguments, and response against the Kubernetes evidence contract.
-An invalid planner response receives one bounded correction attempt, and the
-registry revalidates every corrected call before any tool can execute.
+An invalid planner response receives one bounded correction attempt. Completed
+calls repeated in that corrected response are logged and ignored; remaining
+calls are revalidated by the registry before any tool can execute.
 The retriever returns `KnowledgeDocument` objects; this is a provisional
 agent-facing shape that must be agreed with the RAG owner. The analyst returns
 an `Assessment` with references into the current evidence and knowledge lists.
