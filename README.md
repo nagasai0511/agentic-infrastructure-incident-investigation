@@ -78,6 +78,11 @@ description and classification are retained while the user selects a
 discovered pod/deployment or enters a name for read-only verification.
 Classification and resource selection are provisional; the investigation
 report is based on collected live evidence and still requires engineer review.
+Investigation reports include Bedrock-generated evidence and troubleshooting
+knowledge summaries with citations, and retain source details in expandable
+sections. Summary generation makes an additional Bedrock request when there
+are confirmed facts or retrieved passages; if it fails, the investigation
+report and source details remain available with a warning.
 The UI retries the complete read-only investigation once after a Bedrock
 response-validation failure or an unsupported diagnostic claim. A separate,
 delayed retry is allowed for explicit Bedrock throttling, so the maximum is

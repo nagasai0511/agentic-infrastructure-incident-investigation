@@ -146,6 +146,11 @@ class Finding(BaseModel):
     knowledge_refs: list[int]
 
 
+class InvestigationSummary(BaseModel):
+    evidence: list[Finding]
+    knowledge: list[Finding]
+
+
 class Contradiction(BaseModel):
     description: str
     evidence_refs: list[EvidenceReference]
@@ -218,6 +223,8 @@ class AssistantState(TypedDict):
     selected_resource: NotRequired[Resource]
     operational_report: NotRequired[OperationalReport]
     investigation_result: NotRequired[InvestigationResult]
+    investigation_summary: NotRequired[InvestigationSummary]
+    summary_error: NotRequired[str]
     clarification_question: NotRequired[str]
 
 
@@ -228,4 +235,6 @@ class AssistantResponse(BaseModel):
     operational_report: OperationalReport | None
     incident_preparation: IncidentPreparation | None
     investigation_result: InvestigationResult | None
+    investigation_summary: InvestigationSummary | None = None
+    summary_error: str | None = None
     clarification_question: str | None

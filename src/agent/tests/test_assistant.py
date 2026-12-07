@@ -1,6 +1,7 @@
 from datetime import datetime, timezone
 
 from src.agent.assistant import build_assistant_graph, run_assistant
+from src.agent.bedrock import InvalidBedrockResponseError
 from src.agent.state import (
     Assessment,
     EvidenceResponse,
@@ -9,6 +10,7 @@ from src.agent.state import (
     IncidentPreparation,
     IntentClassification,
     InvestigationResult,
+    InvestigationSummary,
     Resource,
 )
 
@@ -141,7 +143,7 @@ class StubOperationalTools:
         return inventory_response("list_warning_events", "WarningEventList")
 
 
-def build_workflow(intent_value, *, selected_result=None):
+def build_workflow(intent_value, *, selected_result=None, summarizer=None):
     classifier = StubClassifier(intent_value)
     intake = StubIntake()
     tools = StubOperationalTools()
@@ -157,8 +159,70 @@ def build_workflow(intent_value, *, selected_result=None):
         operational_tools=tools,
         investigation_graph=object(),
         investigator=investigator,
+        summarizer=summarizer,
     )
     return workflow, classifier, intake, tools, investigations
+
+
+def test_summary_failure_preserves_completed_investigation():
+    def fail_summary(_result):
+        raise InvalidBedrockResponseError("invalid summary")
+
+    workflow, _, _, _, _ = build_workflow(
+        intent("INCIDENT_INVESTIGATION"), summarizer=fail_summary
+    )
+    description = "The frontend pod is repeatedly restarting."
+    first = run_assistant(workflow, description=description)
+    resumed = run_assistant(
+        workflow,
+        description=description,
+        preparation=first.incident_preparation,
+        selected_resource=Resource(kind="Pod", namespace=NAMESPACE, name="frontend-123"),
+    )
+
+    assert resumed.status == "investigation"
+    assert resumed.investigation_result is not None
+    assert resumed.investigation_summary is None
+    assert resumed.summary_error == "The investigation summary could not be generated."
+
+
+def test_completed_investigation_includes_generated_summary():
+    summary = InvestigationSummary(evidence=[], knowledge=[])
+    calls = []
+
+    def summarize(investigation):
+        calls.append(investigation)
+        return summary
+
+    workflow, _, _, _, _ = build_workflow(
+        intent("INCIDENT_INVESTIGATION"), summarizer=summarize
+    )
+    description = "The frontend pod is repeatedly restarting."
+    first = run_assistant(workflow, description=description)
+    resumed = run_assistant(
+        workflow,
+        description=description,
+        preparation=first.incident_preparation,
+        selected_resource=Resource(kind="Pod", namespace=NAMESPACE, name="frontend-123"),
+    )
+
+    assert len(calls) == 1
+    assert resumed.investigation_summary == summary
+    assert resumed.summary_error is None
+
+
+def test_operational_request_does_not_invoke_investigation_summarizer():
+    calls = []
+
+    def summarize(investigation):
+        calls.append(investigation)
+        return InvestigationSummary(evidence=[], knowledge=[])
+
+    workflow, _, _, _, _ = build_workflow(intent("POD_STATUS"), summarizer=summarize)
+    response = run_assistant(workflow, description="Show pod status.")
+
+    assert response.status == "operational"
+    assert calls == []
 
 
 def test_pod_status_routes_to_live_operational_report_without_incident_work():
