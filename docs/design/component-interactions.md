@@ -2,31 +2,37 @@
 
 ## 1. Overview
 
-The application uses a central LangGraph workflow to coordinate Kubernetes evidence collection and RAG-based troubleshooting.
+The application uses a central LangGraph workflow to route operational status
+requests and coordinate incident investigation.
 
 ## 2. Component Responsibilities
 
 | Component | Responsibility |
 |---|---|
-| API Layer | Accept investigation requests |
-| LangGraph Orchestrator | Manage investigation state and workflow |
-| Kubernetes Tool Layer | Retrieve live cluster evidence |
-| RAG Retrieval | Retrieve relevant troubleshooting documents |
+| Streamlit UI | Accept a single natural-language infrastructure request and render results |
+| Intent Classifier | Return a validated Bedrock intent and bounded filters |
+| LangGraph Orchestrator | Route operational visibility or incident investigation |
+| Kubernetes Tool Layer | Retrieve namespace-scoped evidence and optional read-only node inventory |
+| RAG Retrieval | Retrieve troubleshooting guidance for incidents only |
 | Investigation Logic | Correlate evidence and identify probable causes |
 | Result Formatter | Generate structured investigation reports |
 
 ## 3. Interaction Flow
 
-1. API receives an investigation request.
-2. LangGraph initializes investigation state.
-3. The Bedrock-backed planner determines the evidence required.
-4. Registered Kubernetes tools retrieve live evidence.
-5. Tool responses are validated against the evidence contract.
-6. RAG retrieves relevant troubleshooting knowledge.
-7. The Bedrock-backed analyst correlates live evidence with retrieved knowledge.
-8. Additional evidence is collected if required.
-9. The investigation result is generated.
-10. API returns the structured result.
+1. Streamlit passes the description to the central LangGraph.
+2. The Bedrock intent classifier validates the requested workflow and scope.
+3. Operational intents collect bounded list evidence and generate a
+   deterministic status summary without invoking RAG or incident analysis.
+4. Incident intent runs resource discovery and pauses for clarification when
+   evidence does not uniquely identify a resource.
+5. After resource verification, the existing Bedrock-backed planner selects
+   registered read tools.
+6. Tool responses are validated against the evidence contract.
+7. RAG retrieves relevant troubleshooting knowledge for the incident branch.
+8. The Bedrock analyst correlates live evidence with retrieved knowledge.
+9. The investigation result is generated and requires engineer review.
+10. Unknown intent returns a clarification question without accessing cluster
+    resources.
 
 ## 4. Initial Kubernetes Tool Interfaces
 
@@ -47,6 +53,10 @@ All tools must return the common evidence response structure.
 - Tool execution must be restricted to approved operations.
 - AWS Bedrock receives bounded, secret-redacted investigation context; tools
   remain exclusively in the registered tool layer.
+- Operational tool methods are fixed application callbacks, not LLM-selected
+  actions. Node reads require the separate minimal read-only ClusterRole.
+- Namespaced status and event reads remain restricted to `online-boutique`.
+- Node capacity/allocatable data is not actual resource utilization.
 
 ## 6. Integration Principle
 

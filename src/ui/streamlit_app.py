@@ -14,7 +14,12 @@ if str(PROJECT_ROOT) not in sys.path:
 import streamlit as st
 from chromadb.errors import ChromaError
 
-from src.agent.application import build_bedrock_graph, build_bedrock_intake
+from src.agent.application import (
+    build_bedrock_assistant_graph,
+    build_bedrock_graph,
+    build_bedrock_intake,
+)
+from src.agent.assistant import run_assistant
 from src.agent.bedrock import (
     BedrockConfigurationError,
     BedrockError,
@@ -28,8 +33,11 @@ from src.agent.bedrock import (
 from src.agent.graph import investigate
 from src.agent.intake import BedrockIncidentIntake, ResourceSelectionError
 from src.agent.state import (
+    AssistantResponse,
+    IntentClassification,
     IncidentPreparation,
     InvestigationResult,
+    OperationalReport,
     Resource,
 )
 from src.rag.agent_adapter import make_retriever
@@ -59,6 +67,17 @@ class InvestigationRuntime:
     graph: object
     intake: BedrockIncidentIntake
     allowed_namespace: str
+    assistant_graph: object
+
+
+@st.cache_resource(show_spinner=False)
+def _get_rag_retriever():
+    store = ChromaStore(RAG_DATABASE, BGEEmbedder())
+    return make_retriever(store)
+
+
+def _lazy_rag_retriever(state):
+    return _get_rag_retriever()(state)
 
 
 @st.cache_resource(show_spinner=False)
@@ -67,20 +86,26 @@ def get_runtime() -> InvestigationRuntime:
     bedrock_settings = BedrockSettings.from_environment()
     kubernetes_settings = KubernetesSettings.from_environment()
     registry = build_kubernetes_tool_registry(settings=kubernetes_settings)
-    store = ChromaStore(RAG_DATABASE, BGEEmbedder())
     chat_model = create_chat_model(bedrock_settings)
     llm = BedrockLLM(chat_model)
     graph = build_bedrock_graph(
         registry=registry,
-        retriever=make_retriever(store),
+        retriever=_lazy_rag_retriever,
         settings=bedrock_settings,
         chat_model=chat_model,
     )
     intake = build_bedrock_intake(llm=llm, settings=kubernetes_settings)
+    assistant_graph = build_bedrock_assistant_graph(
+        llm=llm,
+        intake=intake,
+        settings=kubernetes_settings,
+        investigation_graph=graph,
+    )
     return InvestigationRuntime(
         graph=graph,
         intake=intake,
         allowed_namespace=registry.approved_namespace,
+        assistant_graph=assistant_graph,
     )
 
 
@@ -267,6 +292,102 @@ def render_report(result: InvestigationResult, incident_type: str) -> None:
     st.info(_REMINDER)
 
 
+def render_operational_report(report: OperationalReport) -> None:
+    summary = report.summary
+    st.header("Infrastructure Status")
+    st.caption(
+        "Collected: "
+        f"{report.collected_at.astimezone().strftime('%Y-%m-%d %H:%M:%S %Z')}"
+    )
+    if "overall_health" in summary:
+        st.subheader("Overall Health")
+        st.info(summary["overall_health"])
+
+    pods = summary.get("pods", {})
+    if "pods" in summary:
+        st.subheader("Infrastructure Overview")
+        st.json(
+            {
+                "Total pods": pods.get("total", 0),
+                "Pod phases": pods.get("by_phase", {}),
+                "Not Ready": pods.get("not_ready", 0),
+                "Pods with restart activity": pods.get(
+                    "with_restart_activity", 0
+                ),
+            }
+        )
+        st.subheader("Pod Status by Node")
+        st.table(pods.get("by_node", []))
+        if pods.get("issues"):
+            st.subheader("Pods Requiring Attention")
+            st.table(pods["issues"])
+
+    deployments = summary.get("deployments", {})
+    if "deployments" in summary:
+        st.subheader("Deployment Status")
+        st.table(
+            [
+                {
+                    "Deployment": item.get("name"),
+                    "Desired": item.get("desired"),
+                    "Ready": item.get("ready"),
+                    "Available": item.get("available"),
+                    "Unavailable": item.get("unavailable"),
+                }
+                for item in deployments["rows"]
+            ]
+        )
+
+    nodes = summary.get("nodes", {})
+    if "nodes" in summary:
+        st.subheader("Node Status")
+        st.table(
+            [
+                {
+                    "Node": item.get("name"),
+                    "Ready": item.get("ready"),
+                    "Memory Pressure": item.get("pressures", {}).get(
+                        "MemoryPressure"
+                    ),
+                    "Disk Pressure": item.get("pressures", {}).get("DiskPressure"),
+                    "PID Pressure": item.get("pressures", {}).get("PIDPressure"),
+                    "Network Unavailable": item.get("pressures", {}).get(
+                        "NetworkUnavailable"
+                    ),
+                }
+                for item in nodes["rows"]
+            ]
+        )
+        st.caption(
+            "Capacity and allocatable values are not actual utilization. "
+            "Metrics Server is not integrated."
+        )
+
+    warning_events = summary.get("warning_events", [])
+    if warning_events:
+        st.subheader("Warning Events")
+        st.table(warning_events)
+    if deployments.get("issues"):
+        st.subheader("Deployments Requiring Attention")
+        st.table(deployments["issues"])
+    if nodes.get("issues"):
+        st.subheader("Nodes Requiring Attention")
+        st.table(nodes["issues"])
+
+    errors = summary.get("collection_errors", [])
+    if errors:
+        st.subheader("Unavailable Data")
+        for error in errors:
+            st.warning(
+                f"{error.get('source')}: {error.get('code')} — "
+                f"{error.get('message')}"
+            )
+    st.caption(
+        "Operational status is based on collected API evidence; it does not "
+        "include CPU or memory utilization."
+    )
+
+
 def _friendly_error(error: Exception) -> str:
     if isinstance(error, KubernetesConfigurationError):
         return "Kubernetes access is unavailable. Check the read-only kubeconfig and cluster connectivity."
@@ -332,17 +453,51 @@ def _run_selected_investigation(
     st.session_state["selected_resource"] = resource.model_dump(mode="json")
     st.session_state["investigation_status"] = "running"
     try:
-        result = run_investigation(
-            runtime,
+        response = run_assistant(
+            runtime.assistant_graph,
+            description=preparation.incident_description,
             preparation=preparation,
-            resource=resource,
+            selected_resource=resource,
+            intent_classification=IntentClassification.model_validate(
+                st.session_state["intent_classification"]
+            ),
         )
     except Exception:
         st.session_state["investigation_status"] = "failed"
         raise
-    st.session_state["latest_investigation"] = result.model_dump(mode="json")
-    st.session_state["latest_incident_type"] = preparation.classification.incident_type
+    _store_assistant_response(response)
     st.session_state["investigation_status"] = "completed"
+
+
+def _store_assistant_response(response: AssistantResponse) -> None:
+    st.session_state["assistant_response"] = response.model_dump(mode="json")
+    st.session_state["assistant_description"] = response.description
+    st.session_state["intent_classification"] = (
+        response.intent_classification.model_dump(mode="json")
+    )
+    if response.incident_preparation is not None:
+        st.session_state["incident_preparation"] = (
+            response.incident_preparation.model_dump(mode="json")
+        )
+    else:
+        st.session_state.pop("incident_preparation", None)
+    if response.investigation_result is not None:
+        st.session_state["latest_investigation"] = (
+            response.investigation_result.model_dump(mode="json")
+        )
+        st.session_state["latest_incident_type"] = (
+            response.incident_preparation.classification.incident_type
+            if response.incident_preparation is not None
+            else "Unknown / Other"
+        )
+    elif response.status != "investigation":
+        st.session_state.pop("latest_investigation", None)
+    if response.operational_report is not None:
+        st.session_state["latest_operational_report"] = (
+            response.operational_report.model_dump(mode="json")
+        )
+    else:
+        st.session_state.pop("latest_operational_report", None)
 
 
 def _render_resource_clarification(
@@ -401,12 +556,14 @@ def _render_resource_clarification(
             state="running",
             expanded=True,
         ) as status:
-            resource = runtime.intake.verify_selection(
-                preparation,
-                candidate_id=candidate_id or None,
-                resource_kind=resource_kind if not candidate_id else None,
-                resource_name=resource_name.strip() if not candidate_id else None,
-            )
+            if candidate_id:
+                resource = candidates_by_id[candidate_id].resource
+            else:
+                resource = Resource(
+                    kind=resource_kind,
+                    namespace=runtime.allowed_namespace,
+                    name=resource_name.strip(),
+                )
             st.session_state.pop("latest_investigation", None)
             _run_selected_investigation(runtime, preparation, resource)
             status.update(label="Investigation complete", state="complete", expanded=False)
@@ -430,95 +587,123 @@ def main(
 ) -> None:
     st.title("Agentic Infrastructure Incident Investigator")
     st.write(
-        "AI-assisted Kubernetes incident investigation using live infrastructure "
-        "evidence and troubleshooting knowledge."
+        "Ask for live infrastructure status or describe an incident to investigate."
     )
-    st.header("Incident Details")
+    st.header("Infrastructure Request")
 
     with st.form("incident_form"):
         description = st.text_area(
-            "Incident Description",
+            "Incident / Operations Description",
             key="incident_description_input",
             placeholder=(
-                "The frontend application is unavailable. Its pod keeps restarting, "
-                "and users cannot access the application."
+                "Show all pods that are not running, or describe an incident "
+                "you want investigated."
             ),
         )
-        submitted = st.form_submit_button("Investigate", type="primary")
+        submitted = st.form_submit_button("Submit", type="primary")
 
     if submitted:
         if not description.strip():
-            st.error("Enter an incident description.")
+            st.error("Enter an infrastructure operations description.")
         else:
             try:
                 with st.status(
-                    "Classifying incident and identifying affected resources",
+                    "Classifying request and collecting live evidence",
                     state="running",
                     expanded=True,
                 ) as status:
-                    runtime = (runtime_factory or get_runtime)()
-                    existing = _stored_preparation()
+                    cached_value = st.session_state.get("assistant_response")
+                    has_cached_result = bool(
+                        st.session_state.get("latest_investigation")
+                        or st.session_state.get("latest_operational_report")
+                        or (
+                            cached_value
+                            and cached_value.get("status") == "unknown"
+                        )
+                    )
                     if (
-                        existing is not None
-                        and existing.incident_description == description.strip()
+                        cached_value
+                        and cached_value.get("description") == description.strip()
+                        and has_cached_result
                     ):
-                        preparation = existing
-                    else:
-                        st.session_state["investigation_status"] = "classifying"
-                        preparation = runtime.intake.prepare(description.strip())
-                        st.session_state.pop("latest_investigation", None)
-                        st.session_state.pop("selected_resource", None)
-                        st.session_state["incident_preparation"] = (
-                            preparation.model_dump(mode="json")
-                        )
-
-                    selected_value = st.session_state.get("selected_resource")
-                    if preparation.selected_resource is not None:
-                        candidate_id = next(
-                            candidate.candidate_id
-                            for candidate in preparation.candidates
-                            if candidate.resource == preparation.selected_resource
-                        )
-                        resource = runtime.intake.verify_selection(
-                            preparation,
-                            candidate_id=candidate_id,
-                        )
-                    elif selected_value:
-                        resource = Resource.model_validate(selected_value)
-                        resource = runtime.intake.verify_selection(
-                            preparation,
-                            candidate_id=next(
-                                (
-                                    candidate.candidate_id
-                                    for candidate in preparation.candidates
-                                    if candidate.resource == resource
-                                ),
-                                None,
-                            ),
-                            resource_kind=resource.kind,
-                            resource_name=resource.name,
-                        )
-                    else:
-                        st.session_state["investigation_status"] = "awaiting_resource"
+                        response = AssistantResponse.model_validate(cached_value)
                         status.update(
-                            label="Resource identification requires clarification",
+                            label="Showing the current request result",
                             state="complete",
                             expanded=False,
                         )
-                        resource = None
-
-                    if resource is not None:
-                        st.session_state.pop("latest_investigation", None)
-                        _run_selected_investigation(runtime, preparation, resource)
+                    else:
+                        runtime = (runtime_factory or get_runtime)()
+                        preparation = _stored_preparation()
+                        if (
+                            preparation is None
+                            or preparation.incident_description != description.strip()
+                        ):
+                            for key in (
+                                "assistant_response",
+                                "intent_classification",
+                                "incident_preparation",
+                                "selected_resource",
+                                "latest_investigation",
+                                "latest_operational_report",
+                            ):
+                                st.session_state.pop(key, None)
+                            preparation = None
+                            intent_classification = None
+                            selected_resource = None
+                        else:
+                            intent_value = st.session_state.get(
+                                "intent_classification"
+                            )
+                            intent_classification = (
+                                IntentClassification.model_validate(intent_value)
+                                if intent_value
+                                else None
+                            )
+                            selected_value = st.session_state.get("selected_resource")
+                            selected_resource = (
+                                Resource.model_validate(selected_value)
+                                if selected_value
+                                else None
+                            )
+                        st.session_state["investigation_status"] = "routing"
+                        response = run_assistant(
+                            runtime.assistant_graph,
+                            description=description.strip(),
+                            preparation=preparation,
+                            selected_resource=selected_resource,
+                            intent_classification=intent_classification,
+                        )
+                        _store_assistant_response(response)
+                    if response.status == "clarification":
+                        st.session_state["investigation_status"] = "awaiting_resource"
                         status.update(
-                            label="Investigation complete",
+                            label="Resource identification needs clarification",
+                            state="complete",
+                            expanded=False,
+                        )
+                    elif response.status == "unknown":
+                        st.session_state["investigation_status"] = "clarification_needed"
+                        status.update(
+                            label="Request needs clarification",
+                            state="complete",
+                            expanded=False,
+                        )
+                    else:
+                        st.session_state["investigation_status"] = "completed"
+                        status.update(
+                            label=(
+                                "Operational status ready"
+                                if response.status == "operational"
+                                else "Investigation complete"
+                            ),
                             state="complete",
                             expanded=False,
                         )
             except Exception as error:
                 status_message = sanitize_for_prompt(str(error), max_chars=800)
                 LOGGER.error(
-                    "Incident intake or investigation failed (type=%s, detail=%s)",
+                    "Assistant request failed (type=%s, detail=%s)",
                     type(error).__name__,
                     status_message,
                 )
@@ -526,6 +711,21 @@ def main(
                 _display_error(error)
 
     _render_resource_clarification(runtime_factory or get_runtime)
+
+    stored_assistant = st.session_state.get("assistant_response")
+    if stored_assistant:
+        try:
+            response = AssistantResponse.model_validate(stored_assistant)
+            if response.status == "unknown" and response.clarification_question:
+                st.info(response.clarification_question)
+            if response.operational_report:
+                render_operational_report(response.operational_report)
+        except (TypeError, ValueError) as error:
+            LOGGER.error(
+                "Stored assistant response is invalid (type=%s)",
+                type(error).__name__,
+            )
+            st.error("The saved assistant response could not be displayed. Submit again.")
 
     stored_result = st.session_state.get("latest_investigation")
     if stored_result:

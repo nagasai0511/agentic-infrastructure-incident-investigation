@@ -3,7 +3,7 @@
 from datetime import datetime, timedelta
 from typing import Literal, NotRequired, TypedDict
 
-from pydantic import BaseModel, JsonValue, field_validator
+from pydantic import BaseModel, ConfigDict, Field, JsonValue, field_validator
 
 
 class Resource(BaseModel):
@@ -22,6 +22,40 @@ IncidentType = Literal[
 ]
 ResourceKind = Literal["Pod", "Deployment", "Unknown"]
 Confidence = Literal["high", "medium", "low"]
+AssistantIntent = Literal[
+    "POD_STATUS",
+    "DEPLOYMENT_STATUS",
+    "NODE_STATUS",
+    "CLUSTER_HEALTH",
+    "RESOURCE_OVERVIEW",
+    "INCIDENT_INVESTIGATION",
+    "UNKNOWN",
+]
+OperationalResourceKind = Literal["Pod", "Deployment", "Node", "Cluster", "Unknown"]
+PodPhase = Literal["Pending", "Running", "Succeeded", "Failed", "Unknown"]
+
+
+class IntentFilters(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    node_name: str | None = None
+    pod_phase: PodPhase | None = None
+    not_running: bool | None = None
+    minimum_restarts: int | None = Field(default=None, ge=0, le=10_000)
+
+
+class IntentClassification(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    intent: AssistantIntent
+    resource_kind: OperationalResourceKind
+    resource_name: str | None
+    namespace: str | None
+    requested_information: list[str]
+    filters: IntentFilters
+    confidence: Confidence
+    rationale: str
+    clarification_question: str | None
 
 
 class IncidentClassification(BaseModel):
@@ -74,6 +108,20 @@ class EvidenceResponse(BaseModel):
     @field_validator("collected_at")
     @classmethod
     def timestamp_is_utc(cls, value: datetime) -> datetime:
+        if value.utcoffset() != timedelta(0):
+            raise ValueError("collected_at must be a timezone-aware UTC timestamp")
+        return value
+
+
+class OperationalReport(BaseModel):
+    intent: AssistantIntent
+    summary: dict[str, JsonValue]
+    evidence: list[EvidenceResponse]
+    collected_at: datetime
+
+    @field_validator("collected_at")
+    @classmethod
+    def operational_timestamp_is_utc(cls, value: datetime) -> datetime:
         if value.utcoffset() != timedelta(0):
             raise ValueError("collected_at must be a timezone-aware UTC timestamp")
         return value
@@ -161,3 +209,23 @@ class InvestigationState(TypedDict):
     tool_calls: list[ToolCall]
     errors: list[str]
     result: InvestigationResult | None
+
+
+class AssistantState(TypedDict):
+    description: str
+    intent_classification: NotRequired[IntentClassification]
+    incident_preparation: NotRequired[IncidentPreparation]
+    selected_resource: NotRequired[Resource]
+    operational_report: NotRequired[OperationalReport]
+    investigation_result: NotRequired[InvestigationResult]
+    clarification_question: NotRequired[str]
+
+
+class AssistantResponse(BaseModel):
+    description: str
+    intent_classification: IntentClassification
+    status: Literal["operational", "investigation", "clarification", "unknown"]
+    operational_report: OperationalReport | None
+    incident_preparation: IncidentPreparation | None
+    investigation_result: InvestigationResult | None
+    clarification_question: str | None

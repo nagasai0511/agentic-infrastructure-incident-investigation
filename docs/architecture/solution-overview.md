@@ -2,7 +2,9 @@
 
 ## 1. Objective
 
-Build an Agentic AI application that assists infrastructure engineers in investigating incidents by collecting infrastructure evidence, correlating findings, identifying probable root causes and recommending corrective actions.
+Build an Agentic AI application that assists infrastructure engineers with
+operational visibility and incident investigation using live infrastructure
+evidence, troubleshooting knowledge and human-reviewed recommendations.
 
 The initial POC focuses on Kubernetes incidents running on K3s hosted on Ubuntu VMs.
 
@@ -34,18 +36,20 @@ The solution consists of five logical components:
 4. **Investigation Engine:** Correlates live evidence with retrieved knowledge and evaluates probable causes.
 5. **API Layer:** Exposes investigation requests and structured results.
 
-## 4. Investigation Workflow
+## 4. Assistant Workflow
 
-1. Receive an incident description or Kubernetes resource reference.
-2. Understand the incident and identify the affected resource.
-3. Plan the evidence required.
-4. Select and invoke approved Kubernetes tools.
-5. Collect and validate tool responses.
-6. Retrieve relevant troubleshooting knowledge.
-7. Correlate evidence and evaluate possible root causes.
-8. Identify missing information or conflicting findings.
-9. Produce a structured investigation report.
-10. Present recommendations for engineer review.
+1. Receive one natural-language infrastructure request.
+2. Classify intent with a structured Bedrock response.
+3. Route status requests to bounded Kubernetes reads and deterministic
+   operational summaries.
+4. Route incident descriptions to the existing incident classification,
+   resource discovery and clarification flow.
+5. Plan incident evidence collection and invoke only registered read tools.
+6. Collect and validate evidence against the existing contract.
+7. Retrieve troubleshooting knowledge for incident requests only.
+8. Correlate evidence and identify missing or conflicting information.
+9. Produce a structured incident investigation report for engineer review.
+10. Ask for clarification when intent or resource selection is ambiguous.
 
 The workflow may revisit evidence collection when additional information is required.
 
@@ -66,6 +70,9 @@ The workflow may revisit evidence collection when additional information is requ
 - No pod exec or resource modification.
 - No autonomous remediation in the initial POC.
 - Human review before corrective action.
+- Node visibility uses a separate minimal read-only ClusterRole when enabled;
+  it does not grant node mutations or access to Secrets.
+- Node capacity and allocatable values are not presented as actual utilization.
 
 ## 7. Expected Investigation Output
 

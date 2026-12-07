@@ -1,6 +1,7 @@
 # Kubernetes evidence tools
 
-This module provides four read-only Kubernetes tools that return the existing
+This module provides four read-only incident evidence tools and bounded
+operational inventory reads. Every result uses the existing
 `EvidenceResponse` contract from `src/agent/state.py`. It does not contain
 orchestration or model-provider logic.
 
@@ -38,8 +39,8 @@ credentials and raw API error bodies are not logged or returned as evidence.
 
 ## Tools and evidence
 
-`build_kubernetes_tool_registry()` returns the existing agent `ToolRegistry`
-with only these registered tools:
+`build_kubernetes_tool_registry()` returns the incident `ToolRegistry` with
+only these model-selectable tools:
 
 - `get_pod_details(namespace, pod_name)`: phase, conditions, pod IP, node,
   containers, readiness, restart counts, current/last states, resource
@@ -53,6 +54,18 @@ with only these registered tools:
 - `get_deployment_details(namespace, deployment_name)`: rollout counts,
   conditions, strategy, selector, and only ReplicaSets owned by the requested
   Deployment.
+
+`KubernetesOperationalTools` supplies fixed read-only inventory calls used by
+the LangGraph operational branch. They are not planner-selectable tools:
+
+- `list_pods`: bounded pod summaries with node, phase, readiness, restart
+  counts and container states; supports validated node, phase and restart
+  filters.
+- `list_deployments`: desired, ready, available and unavailable replicas,
+  rollout conditions and selectors.
+- `list_nodes`: readiness, pressure conditions, roles, Kubernetes version,
+  capacity and allocatable values. It does not report utilization.
+- `list_warning_events`: bounded Warning events in the approved namespace.
 
 Every tool independently validates the namespace and resource names before an
 API request. Only the `online-boutique` namespace is allowed. The registered
@@ -75,7 +88,7 @@ graph = build_bedrock_graph(
 
 ## Permissions
 
-The ServiceAccount should have namespace-scoped read access only:
+The ServiceAccount requires namespace-scoped read access for:
 
 - `get`, `list` on `pods`
 - `get` on `pods/log`
@@ -83,9 +96,34 @@ The ServiceAccount should have namespace-scoped read access only:
 - `get`, `list` on `deployments`
 - `list` on `replicasets` (used only with the deployment's label selector)
 
-Do not grant Secret, Node, write, exec, or cluster-admin permissions. The
-optional integration RBAC test uses a non-persistent
-`SelfSubjectAccessReview` request to verify allowed and denied verbs; it does
+Node visibility is cluster-scoped. It is separately enabled by the minimal
+ClusterRole and ClusterRoleBinding manifest at
+`deploy/kubernetes/agent-investigator-node-readonly-rbac.yaml`. Review and
+apply that manifest only through the cluster's approved change process; it
+grants `get`, `list`, and `watch` on `nodes` only. If it is not applied or
+permission is denied, node and cluster-health results report the missing data
+instead of claiming that the cluster is healthy.
+
+After an authorized operator applies the manifest, verify effective access
+from an identity allowed to perform impersonation checks:
+
+```bash
+kubectl auth can-i get nodes \
+  --as=system:serviceaccount:online-boutique:agent-investigator
+kubectl auth can-i list nodes \
+  --as=system:serviceaccount:online-boutique:agent-investigator
+kubectl auth can-i watch nodes \
+  --as=system:serviceaccount:online-boutique:agent-investigator
+kubectl auth can-i delete nodes \
+  --as=system:serviceaccount:online-boutique:agent-investigator
+kubectl auth can-i list secrets -n online-boutique \
+  --as=system:serviceaccount:online-boutique:agent-investigator
+```
+
+The first three checks should return `yes`; delete and Secret checks should
+return `no`. Do not grant Secret, write, exec, or cluster-admin permissions.
+The optional integration RBAC test uses non-persistent
+`SelfSubjectAccessReview` requests to verify allowed and denied verbs; it does
 not attempt destructive operations or modify cluster resources.
 
 ## Tests
@@ -109,6 +147,7 @@ KUBECONFIG_PATH="$HOME/.kube/config" \
 
 The live checks verify the active kubeconfig context and TLS CA configuration,
 discover a running pod and frontend deployment dynamically, validate returned
-`EvidenceResponse` records, and check read-only RBAC. They perform reads and
-non-persistent authorization-review requests only. No cluster configuration,
-Kubernetes resources, or RBAC policy is changed by the tests.
+`EvidenceResponse` records, exercise bounded operational lists, and check
+read-only RBAC. They perform reads and non-persistent authorization-review
+requests only. No cluster configuration, Kubernetes resources, or RBAC policy
+is changed by the tests.

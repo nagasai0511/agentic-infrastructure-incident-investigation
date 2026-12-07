@@ -11,6 +11,7 @@ from kubernetes.client import V1SelfSubjectAccessReviewSpec
 
 from src.agent.state import EvidenceResponse
 from src.tools.kubernetes import (
+    KubernetesOperationalTools,
     KubernetesSettings,
     KubernetesTools,
     discover_kubernetes_resources,
@@ -67,6 +68,33 @@ def test_resource_discovery_live_is_namespace_scoped_and_bounded(cluster):
         and candidate.resource.kind in {"Pod", "Deployment"}
         for candidate in candidates
     )
+
+
+def test_operational_inventory_live_reads_are_bounded(cluster):
+    settings, api, _ = cluster
+    tools = KubernetesOperationalTools(api, settings)
+
+    pods = tools.list_pods()
+    deployments = tools.list_deployments()
+    nodes = tools.list_nodes()
+    warnings = tools.list_warning_events()
+
+    assert pods.status == "success"
+    assert len(pods.evidence["items"]) <= 500
+    assert all(
+        item["namespace"] == NAMESPACE
+        for item in pods.evidence["items"]
+    )
+    assert deployments.status == "success"
+    assert len(deployments.evidence["items"]) <= 500
+    assert nodes.status == "success", (
+        "Apply the separately reviewed node-readonly RBAC manifest before "
+        "running node inventory integration tests."
+    )
+    assert len(nodes.evidence["items"]) <= 500
+    assert nodes.evidence["utilization_available"] is False
+    assert warnings.status == "success"
+    assert len(warnings.evidence["items"]) <= settings.max_events
 
 
 def assert_evidence_contract(response, *, tool_name, kind, name):
@@ -267,6 +295,9 @@ def access_allowed(cluster, *, verb, resource, group="", namespace=None, subreso
         ("get", "deployments", "apps", NAMESPACE, None),
         ("list", "deployments", "apps", NAMESPACE, None),
         ("list", "replicasets", "apps", NAMESPACE, None),
+        ("get", "nodes", "", None, None),
+        ("list", "nodes", "", None, None),
+        ("watch", "nodes", "", None, None),
     ],
 )
 def test_required_read_permissions_are_granted(
@@ -289,7 +320,9 @@ def test_required_read_permissions_are_granted(
         ("create", "deployments", "apps", NAMESPACE),
         ("patch", "deployments", "apps", NAMESPACE),
         ("get", "secrets", "", NAMESPACE),
-        ("list", "nodes", "", None),
+        ("delete", "nodes", "", None),
+        ("patch", "nodes", "", None),
+        ("list", "secrets", "", None),
     ],
 )
 def test_write_secret_and_cluster_wide_permissions_are_denied(
