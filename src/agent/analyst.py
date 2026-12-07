@@ -12,6 +12,7 @@ from .state import (
     EvidenceReference,
     InvestigationState,
 )
+from .tracing import operation_scope, trace_event
 
 _MAX_ANALYSIS_EVIDENCE = 6
 _MAX_ANALYSIS_KNOWLEDGE = 4
@@ -114,6 +115,11 @@ class BedrockAnalyst:
         try:
             return self._assess(state)
         except _UnsupportedDiagnosticClaimError:
+            trace_event(
+                "assessment.diagnostic_claim_rejected_after_correction",
+                level=40,
+                failure_type="UnsupportedDiagnosticClaimError",
+            )
             LOGGER.warning(
                 "Bedrock analyst omitted an unsupported diagnosis after correction."
             )
@@ -178,11 +184,12 @@ class BedrockAnalyst:
             ),
         }
         try:
-            assessment = self._llm.invoke_json(
-                system_prompt=ANALYSIS_PROMPT,
-                payload=payload,
-                output_model=Assessment,
-            )
+            with operation_scope("assessment"):
+                assessment = self._llm.invoke_json(
+                    system_prompt=ANALYSIS_PROMPT,
+                    payload=payload,
+                    output_model=Assessment,
+                )
             self._validate_evidence_support(assessment, evidence, knowledge)
         except (
             _InvalidEvidencePointerError,
@@ -239,17 +246,18 @@ class BedrockAnalyst:
                 "correction attempt; preserve all evidence limitations and do not "
                 "invent facts."
             )
-            assessment = self._llm.invoke_json(
-                system_prompt=correction_prompt,
-                payload={
-                    **payload,
-                    "correction_context": {
-                        "validation_error": str(exc),
-                        "failed_assessment": assessment.model_dump(mode="json"),
+            with operation_scope("assessment_correction"):
+                assessment = self._llm.invoke_json(
+                    system_prompt=correction_prompt,
+                    payload={
+                        **payload,
+                        "correction_context": {
+                            "validation_error": str(exc),
+                            "failed_assessment": assessment.model_dump(mode="json"),
+                        },
                     },
-                },
-                output_model=Assessment,
-            )
+                    output_model=Assessment,
+                )
             assessment = self._validate_corrected_assessment(
                 assessment,
                 evidence,

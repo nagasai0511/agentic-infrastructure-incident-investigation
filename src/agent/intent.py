@@ -9,6 +9,7 @@ from pydantic import BaseModel, ConfigDict
 from .bedrock import BedrockLLM
 from .prompts import INTENT_CLASSIFICATION_PROMPT
 from .state import IntentClassification
+from .tracing import operation_scope, trace_event
 
 _RESOURCE_NAME = re.compile(r"^[a-z0-9](?:[-a-z0-9.]*[a-z0-9])?$")
 _ALLOWED_NAMESPACE = "online-boutique"
@@ -38,11 +39,12 @@ class IntentClassifier:
         if not isinstance(description, str) or not description.strip():
             raise ValueError("Enter an infrastructure operations description.")
 
-        response = self._llm.invoke_json(
-            system_prompt=INTENT_CLASSIFICATION_PROMPT,
-            payload={"description": description.strip()[:4_000]},
-            output_model=IntentResponse,
-        )
+        with operation_scope("intent_classification"):
+            response = self._llm.invoke_json(
+                system_prompt=INTENT_CLASSIFICATION_PROMPT,
+                payload={"description": description.strip()[:4_000]},
+                output_model=IntentResponse,
+            )
         values = response.model_dump()
         try:
             classification = IntentClassification.model_validate(values)
@@ -85,6 +87,14 @@ class IntentClassifier:
         classification.requested_information = [
             item[:100] for item in classification.requested_information[:10]
         ]
+        trace_event(
+            "intent.classification_completed",
+            intent=classification.intent,
+            confidence=classification.confidence,
+            resource_kind=classification.resource_kind,
+            resource_name=classification.resource_name,
+            namespace=classification.namespace,
+        )
         return classification
 
     @staticmethod

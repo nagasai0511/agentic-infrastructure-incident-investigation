@@ -1,9 +1,12 @@
 """Reusable AWS Bedrock Converse client and structured JSON invocation."""
 
 import json
+import logging
 import math
 import os
 import re
+import time
+import uuid
 from collections.abc import Mapping
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -13,6 +16,8 @@ from urllib.parse import urlparse
 from dotenv import load_dotenv
 from langchain_core.messages import HumanMessage, SystemMessage
 from pydantic import BaseModel, SecretStr, ValidationError
+
+from .tracing import current_operation, fingerprint, trace_event
 
 _PROJECT_ROOT = Path(__file__).resolve().parents[2]
 _MAX_INPUT_CHARS = 24_000
@@ -285,15 +290,53 @@ class BedrockLLM:
                 )
             ),
         ]
+        invocation_id = uuid.uuid4().hex
+        operation = current_operation() or output_model.__name__.lower()
+        started = time.perf_counter()
+        trace_event(
+            "bedrock.request_sent",
+            invocation_id=invocation_id,
+            operation=operation,
+            output_schema=output_model.__name__,
+            model_id=getattr(self._chat_model, "model_id", None),
+            prompt_sha256=fingerprint(system_prompt),
+            payload_sha256=fingerprint(input_json),
+            payload_chars=len(input_json),
+        )
         try:
             response = self._chat_model.invoke(messages)
         except NoCredentialsError as exc:
+            trace_event(
+                "bedrock.request_failed",
+                level=logging.ERROR,
+                invocation_id=invocation_id,
+                operation=operation,
+                failure_type=type(exc).__name__,
+                failure_code="NO_CREDENTIALS",
+                elapsed_ms=round((time.perf_counter() - started) * 1000),
+            )
             raise BedrockConfigurationError(
                 "AWS credentials were not found in the SDK credential provider chain."
             ) from exc
         except ClientError as exc:
             error = exc.response.get("Error", {})
             code = str(error.get("Code", "BedrockServiceError"))
+            response_metadata = exc.response.get("ResponseMetadata", {})
+            aws_request_id = (
+                response_metadata.get("RequestId")
+                if isinstance(response_metadata, Mapping)
+                else None
+            )
+            trace_event(
+                "bedrock.request_failed",
+                level=logging.ERROR,
+                invocation_id=invocation_id,
+                operation=operation,
+                failure_type=type(exc).__name__,
+                failure_code=code,
+                aws_request_id=aws_request_id,
+                elapsed_ms=round((time.perf_counter() - started) * 1000),
+            )
             if code in {
                 "AccessDeniedException",
                 "UnrecognizedClientException",
@@ -315,9 +358,29 @@ class BedrockLLM:
                 retryable=code in {"ThrottlingException", "TooManyRequestsException"},
             ) from exc
         except BotoCoreError as exc:
+            trace_event(
+                "bedrock.request_failed",
+                level=logging.ERROR,
+                invocation_id=invocation_id,
+                operation=operation,
+                failure_type=type(exc).__name__,
+                failure_code="BOTOCORE_ERROR",
+                elapsed_ms=round((time.perf_counter() - started) * 1000),
+            )
             raise BedrockInvocationError(
                 "Bedrock connectivity or AWS credential resolution failed."
             ) from exc
+        except Exception as exc:
+            trace_event(
+                "bedrock.request_failed",
+                level=logging.ERROR,
+                invocation_id=invocation_id,
+                operation=operation,
+                failure_type=type(exc).__name__,
+                failure_code="UNEXPECTED_CLIENT_ERROR",
+                elapsed_ms=round((time.perf_counter() - started) * 1000),
+            )
+            raise
 
         metadata = getattr(response, "response_metadata", None)
         stop_reason = ""
@@ -328,12 +391,31 @@ class BedrockLLM:
                 or metadata.get("finish_reason")
                 or ""
             ).lower()
+        aws_request_id = None
+        if isinstance(metadata, Mapping):
+            aws_request_id = metadata.get("requestId") or metadata.get("request_id")
+            response_metadata = metadata.get("ResponseMetadata")
+            if isinstance(response_metadata, Mapping):
+                aws_request_id = response_metadata.get("RequestId") or aws_request_id
+        if isinstance(aws_request_id, str):
+            aws_request_id = aws_request_id[:128]
+        else:
+            aws_request_id = None
         if stop_reason in {
             "max_tokens",
             "length",
             "model_context_window_exceeded",
             "max_tokens_reached",
         }:
+            trace_event(
+                "bedrock.response_incomplete",
+                level=logging.ERROR,
+                invocation_id=invocation_id,
+                operation=operation,
+                aws_request_id=aws_request_id,
+                stop_reason=stop_reason,
+                elapsed_ms=round((time.perf_counter() - started) * 1000),
+            )
             raise IncompleteBedrockResponseError(
                 "Bedrock stopped at its output limit before completing the response."
             )
@@ -348,11 +430,39 @@ class BedrockLLM:
                 if isinstance(block, dict) and isinstance(block.get("text"), str)
             )
         else:
+            trace_event(
+                "bedrock.response_invalid",
+                level=logging.ERROR,
+                invocation_id=invocation_id,
+                operation=operation,
+                aws_request_id=aws_request_id,
+                failure_code="NO_TEXT_CONTENT",
+                elapsed_ms=round((time.perf_counter() - started) * 1000),
+            )
             raise InvalidBedrockResponseError(
                 "Bedrock returned no text content for the structured response."
             )
         text = text.strip()
+        response_sha256 = fingerprint(text)
+        trace_event(
+            "bedrock.response_received",
+            invocation_id=invocation_id,
+            operation=operation,
+            aws_request_id=aws_request_id,
+            response_sha256=response_sha256,
+            response_chars=len(text),
+            stop_reason=stop_reason or None,
+            elapsed_ms=round((time.perf_counter() - started) * 1000),
+        )
         if len(text) > _MAX_OUTPUT_CHARS:
+            trace_event(
+                "bedrock.response_invalid",
+                level=logging.ERROR,
+                invocation_id=invocation_id,
+                operation=operation,
+                response_sha256=response_sha256,
+                failure_code="OUTPUT_TOO_LARGE",
+            )
             raise InvalidBedrockResponseError(
                 "Bedrock response exceeded the configured output-size limit."
             )
@@ -360,8 +470,27 @@ class BedrockLLM:
             text = re.sub(r"^```(?:json)?\s*|\s*```$", "", text, flags=re.IGNORECASE).strip()
         try:
             parsed = json.loads(text)
-            return output_model.model_validate(parsed, extra="forbid")
+            result = output_model.model_validate(parsed, extra="forbid")
         except (json.JSONDecodeError, ValidationError, TypeError, ValueError) as exc:
+            trace_event(
+                "bedrock.response_invalid",
+                level=logging.ERROR,
+                invocation_id=invocation_id,
+                operation=operation,
+                response_sha256=response_sha256,
+                failure_type=type(exc).__name__,
+                failure_code="SCHEMA_VALIDATION_FAILED",
+                elapsed_ms=round((time.perf_counter() - started) * 1000),
+            )
             raise InvalidBedrockResponseError(
                 "Bedrock response was not valid JSON matching the required schema."
             ) from exc
+        trace_event(
+            "bedrock.response_validated",
+            invocation_id=invocation_id,
+            operation=operation,
+            response_sha256=response_sha256,
+            output_schema=output_model.__name__,
+            elapsed_ms=round((time.perf_counter() - started) * 1000),
+        )
+        return result

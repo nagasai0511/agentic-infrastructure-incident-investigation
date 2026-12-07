@@ -9,6 +9,7 @@ from pydantic import BaseModel, ConfigDict, JsonValue, ValidationError
 from .bedrock import BedrockLLM, InvalidBedrockResponseError
 from .prompts import PLANNING_PROMPT
 from .state import InvestigationState, ToolCall
+from .tracing import fingerprint, operation_scope, trace_event
 from .tools import ToolRegistry
 
 
@@ -60,14 +61,29 @@ class BedrockPlanner:
                 assessment.contradictions if assessment is not None else []
             ),
         }
-        response = self._llm.invoke_json(
-            system_prompt=PLANNING_PROMPT,
-            payload=payload,
-            output_model=PlannerResponse,
-        )
+        with operation_scope(f"planner_iteration_{state['iterations'] + 1}"):
+            response = self._llm.invoke_json(
+                system_prompt=PLANNING_PROMPT,
+                payload=payload,
+                output_model=PlannerResponse,
+            )
         try:
-            return self._validate_calls(response, state, registered_tools)
+            calls = self._validate_calls(response, state, registered_tools)
+            trace_event(
+                "planner.plan_validated",
+                iteration=state["iterations"] + 1,
+                calls=self._call_summaries(calls),
+            )
+            return calls
         except InvalidBedrockResponseError as exc:
+            trace_event(
+                "planner.plan_rejected",
+                level=40,
+                iteration=state["iterations"] + 1,
+                failure_type=type(exc).__name__,
+                failure_detail=str(exc)[:300],
+                proposed_calls=self._raw_call_summaries(response.calls),
+            )
             correction_prompt = (
                 PLANNING_PROMPT
                 + "\nYour previous plan failed validation: "
@@ -77,24 +93,71 @@ class BedrockPlanner:
                 "previous_tool_calls. If no uncompleted read-only call can help, "
                 "return an empty calls list."
             )
-            response = self._llm.invoke_json(
-                system_prompt=correction_prompt,
-                payload={
-                    **payload,
-                    "correction_context": {
-                        "validation_error": str(exc),
-                        "failed_plan": response.model_dump(mode="json"),
+            with operation_scope(f"planner_correction_iteration_{state['iterations'] + 1}"):
+                response = self._llm.invoke_json(
+                    system_prompt=correction_prompt,
+                    payload={
+                        **payload,
+                        "correction_context": {
+                            "validation_error": str(exc),
+                            "failed_plan": response.model_dump(mode="json"),
+                        },
                     },
-                },
-                output_model=PlannerResponse,
-            )
+                    output_model=PlannerResponse,
+                )
             try:
-                return self._validate_calls(response, state, registered_tools)
+                calls = self._validate_calls(response, state, registered_tools)
+                trace_event(
+                    "planner.correction_validated",
+                    iteration=state["iterations"] + 1,
+                    calls=self._call_summaries(calls),
+                )
+                return calls
             except InvalidBedrockResponseError as retry_error:
+                trace_event(
+                    "planner.correction_rejected",
+                    level=40,
+                    iteration=state["iterations"] + 1,
+                    failure_type=type(retry_error).__name__,
+                    failure_detail=str(retry_error)[:300],
+                    proposed_calls=self._raw_call_summaries(response.calls),
+                )
                 raise InvalidBedrockResponseError(
                     "Bedrock planner returned an invalid tool call after one "
                     f"correction attempt ({retry_error})"
                 ) from retry_error
+
+    @staticmethod
+    def _raw_call_summaries(calls: list[dict[str, JsonValue]]) -> list[dict[str, Any]]:
+        summaries = []
+        for item in calls[:20]:
+            tool_name = item.get("tool_name")
+            arguments = item.get("arguments")
+            arguments = arguments if isinstance(arguments, dict) else {}
+            canonical = json.dumps(item, sort_keys=True, separators=(",", ":"))
+            summaries.append(
+                {
+                    "tool_name": tool_name if isinstance(tool_name, str) else "invalid",
+                    "namespace": arguments.get("namespace"),
+                    "resource_name": arguments.get("pod_name")
+                    or arguments.get("deployment_name"),
+                    "container_name": arguments.get("container_name"),
+                    "arguments_sha256": fingerprint(canonical),
+                }
+            )
+        return summaries
+
+    @classmethod
+    def _call_summaries(cls, calls: list[ToolCall]) -> list[dict[str, Any]]:
+        return cls._raw_call_summaries(
+            [
+                {
+                    "tool_name": call.tool_name,
+                    "arguments": call.arguments,
+                }
+                for call in calls
+            ]
+        )
 
     def _validate_calls(
         self,
