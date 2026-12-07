@@ -13,12 +13,14 @@ from .discovery import (
 )
 from .registry import build_kubernetes_tool_registry
 from .tools import KubernetesTools
+from .operations import KubernetesOperationalTools
 
 __all__ = [
     "KubernetesAPI",
     "KubernetesConfigurationError",
     "KubernetesDiscoveryError",
     "KubernetesSettings",
+    "KubernetesOperationalTools",
     "KubernetesTools",
     "build_kubernetes_tool_registry",
     "discover_kubernetes_resources",

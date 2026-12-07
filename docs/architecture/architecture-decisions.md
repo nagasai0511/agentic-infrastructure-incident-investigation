@@ -83,3 +83,20 @@ provider chain. It does not fall back to another provider.
 **Security:** Request content is sent to AWS Bedrock. Inputs are bounded and
 secret-like values are redacted; review the applicable data-handling and model
 retention settings before sending incident data.
+
+## ADR-010: General Infrastructure Operations
+
+**Decision:** Route operational status requests and incident investigations
+through one central LangGraph workflow using structured intent classification.
+
+**Status:** Accepted for the POC
+
+**Reason:** Engineers can request live status with one natural-language input
+without forcing informational questions through incident analysis or RAG.
+Operational summaries are computed from read-only API evidence; incident
+investigation retains the existing Bedrock/RAG workflow.
+
+**Security:** Namespaced reads remain limited to `online-boutique`. Optional
+node visibility uses a separate ClusterRole limited to `get`, `list`, and
+`watch` on nodes. It does not grant node mutations, Secret access, or resource
+access in other namespaces. Capacity/allocatable data is not utilization.

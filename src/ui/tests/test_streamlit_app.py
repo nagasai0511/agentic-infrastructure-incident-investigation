@@ -7,6 +7,7 @@ import sys
 import pytest
 from streamlit.testing.v1 import AppTest
 
+from src.agent.assistant import build_assistant_graph
 from src.agent.graph import build_graph
 from src.agent.state import (
     Assessment,
@@ -15,6 +16,7 @@ from src.agent.state import (
     Finding,
     IncidentClassification,
     IncidentPreparation,
+    IntentClassification,
     InvestigationResult,
     KnowledgeDocument,
     Recommendation,
@@ -176,15 +178,78 @@ class StubIntake:
         return resource
 
 
-def make_runtime(*, preparation=None, planned_calls=None):
+class StubIntentClassifier:
+    def __init__(self, classification):
+        self.classification = classification
+
+    def classify(self, _description):
+        return self.classification
+
+
+class StubOperationalTools:
+    def __init__(self):
+        self.calls = []
+
+    def _response(self, name, kind):
+        return EvidenceResponse(
+            tool_name=name,
+            status="success",
+            resource=Resource(
+                kind=kind,
+                namespace="cluster" if kind == "NodeList" else APPROVED_NAMESPACE,
+                name="all",
+            ),
+            evidence={"items": [], "returned": 0, "truncated": False},
+            source="mock",
+            collected_at=NOW,
+            error=None,
+        )
+
+    def list_pods(self, **_filters):
+        self.calls.append("pods")
+        return self._response("list_pods", "PodList")
+
+    def list_deployments(self, **_filters):
+        self.calls.append("deployments")
+        return self._response("list_deployments", "DeploymentList")
+
+    def list_nodes(self):
+        self.calls.append("nodes")
+        return self._response("list_nodes", "NodeList")
+
+    def list_warning_events(self, **_filters):
+        self.calls.append("events")
+        return self._response("list_warning_events", "WarningEventList")
+
+
+def make_runtime(*, preparation=None, planned_calls=None, intent="INCIDENT_INVESTIGATION"):
     planned_calls = planned_calls if planned_calls is not None else []
     graph = build_mock_graph(planned_calls)
     intake = StubIntake(preparation or make_preparation())
+    intent_classification = IntentClassification(
+        intent=intent,
+        resource_kind="Pod" if intent == "INCIDENT_INVESTIGATION" else "Cluster",
+        resource_name=None,
+        namespace=APPROVED_NAMESPACE,
+        requested_information=["status"],
+        filters={},
+        confidence="high",
+        rationale="Stub classification.",
+        clarification_question=None,
+    )
+    operational_tools = StubOperationalTools()
+    assistant_graph = build_assistant_graph(
+        classifier=StubIntentClassifier(intent_classification),
+        intake=intake,
+        operational_tools=operational_tools,
+        investigation_graph=graph,
+    )
     return (
         InvestigationRuntime(
             graph=graph,
             intake=intake,
             allowed_namespace=APPROVED_NAMESPACE,
+            assistant_graph=assistant_graph,
         ),
         planned_calls,
     )
@@ -243,9 +308,11 @@ def test_streamlit_application_loads():
 
     assert not app.exception
     assert app.title[0].value == "Agentic Infrastructure Incident Investigator"
-    assert [item.label for item in app.text_area] == ["Incident Description"]
+    assert [item.label for item in app.text_area] == [
+        "Incident / Operations Description"
+    ]
     assert not app.selectbox
-    assert [button.label for button in app.button] == ["Investigate"]
+    assert [button.label for button in app.button] == ["Submit"]
 
 
 def test_streamlit_entry_point_imports_from_outside_repository(tmp_path):
@@ -271,7 +338,24 @@ def test_missing_mandatory_input_is_rejected_without_backend_calls():
     app = AppTest.from_file(str(APP_PATH)).run()
     app.button[0].click().run()
 
-    assert any("incident description" in element.value for element in app.error)
+    assert any(
+        "infrastructure operations description" in element.value
+        for element in app.error
+    )
+    assert not app.exception
+
+
+def test_operational_request_renders_status_without_incident_workflow():
+    runtime, planner_calls = make_runtime(intent="POD_STATUS")
+    app = main_app_for_runtime(runtime).run()
+    app.text_area[0].set_value("Review status for all the pods in our nodes.")
+    app.button[0].click().run()
+
+    assert any(item.value == "Infrastructure Status" for item in app.header)
+    assert any(item.value == "Pod Status by Node" for item in app.subheader)
+    assert "latest_operational_report" in app.session_state
+    assert "latest_investigation" not in app.session_state
+    assert planner_calls == []
     assert not app.exception
 
 
@@ -614,4 +698,4 @@ def test_backend_exception_is_displayed_safely_in_the_ui(monkeypatch):
 def test_ui_does_not_offer_remediation_controls():
     app = AppTest.from_file(str(APP_PATH)).run()
 
-    assert [button.label for button in app.button] == ["Investigate"]
+    assert [button.label for button in app.button] == ["Submit"]

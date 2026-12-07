@@ -23,16 +23,15 @@ See `src/agent/README.md` for Bedrock setup and agent usage.
 
 Architecture and interface documentation is maintained under `docs/`.
 
-## Streamlit POC
+## Streamlit Operations Assistant
 
-The single-page UI accepts an incident description only. The application
-classifies it with a structured Bedrock response, discovers bounded pod and
-deployment evidence in `online-boutique`, and asks the user to select a
-resource when the live evidence does not uniquely confirm one. A selected
-resource is verified through the existing read-only Kubernetes tools before
-the LangGraph investigation starts. LangGraph remains responsible for
-evidence collection, retrieval, and analysis; the UI does not implement
-Kubernetes tools or execute recommendations.
+The single-page UI accepts one natural-language infrastructure request. A
+structured Bedrock classifier routes operational status requests directly to
+bounded Kubernetes inventory collection or routes described faults to the
+existing incident investigation, resource clarification, RAG, and analysis
+flow. Ambiguous requests receive a clarification question. Operational status
+requests do not invoke incident analysis or RAG. LangGraph remains the central
+router/orchestrator; Kubernetes reads stay in the Python integration layer.
 
 Configure `.env` at the repository root with the Bedrock variables documented
 in `.env.example`. Configure Kubernetes access with the existing
@@ -67,11 +66,18 @@ directory, see [deploy/README.md](deploy/README.md). The service binds port
 8501 on all interfaces and starts automatically at boot.
 Backend clients are cached for the Streamlit process; investigation results
 are kept only in the current browser session and are not cached across runs.
-If identification is ambiguous, the original description and classification
-are retained while the user selects a discovered pod/deployment or enters a
-name for read-only verification. Classification and resource selection are
-provisional; the investigation report is based on collected live evidence and
-still requires engineer review.
+Operational queries cover pod, deployment, node, resource-overview, and
+cluster-health status. Namespaced resources remain limited to
+`online-boutique`. Node health is cluster-scoped and requires the optional
+minimal read-only role in
+[deploy/kubernetes/agent-investigator-node-readonly-rbac.yaml](deploy/kubernetes/agent-investigator-node-readonly-rbac.yaml).
+Without that role, node data is reported as unavailable and cluster health is
+explicitly partial. Node capacity/allocatable values are not utilization
+metrics. For incidents, if identification is ambiguous, the original
+description and classification are retained while the user selects a
+discovered pod/deployment or enters a name for read-only verification.
+Classification and resource selection are provisional; the investigation
+report is based on collected live evidence and still requires engineer review.
 The UI retries the complete read-only investigation once after a Bedrock
 response-validation failure or an unsupported diagnostic claim. A separate,
 delayed retry is allowed for explicit Bedrock throttling, so the maximum is
@@ -86,8 +92,8 @@ Run the UI and backend tests without live AWS or Kubernetes calls:
 LANGSMITH_TRACING=false python -m pytest -q src/ui/tests src/agent/tests src/rag/tests src/tools/kubernetes/tests
 ```
 
-The first BGE model initialization may download model files. Live Bedrock and
-Kubernetes integration tests remain separately gated and require explicit
-opt-in. Namespace-scoped resource discovery needs permission to list pods,
-deployments, and events in `online-boutique`; it does not access Secrets or
-perform Kubernetes write operations.
+The first BGE model initialization may download model files when an incident
+investigation actually performs RAG retrieval. Live Bedrock and Kubernetes
+integration tests remain separately gated and require explicit opt-in.
+Operational queries use the official Kubernetes Python client and do not read
+Secrets or perform Kubernetes write operations.

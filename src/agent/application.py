@@ -4,16 +4,20 @@ from collections.abc import Callable, Sequence
 from functools import partial
 
 from .analyst import BedrockAnalyst
+from .assistant import build_assistant_graph
 from .bedrock import BedrockLLM, BedrockSettings, create_chat_model
 from .graph import build_graph
 from .intake import BedrockIncidentIntake
+from .intent import IntentClassifier
 from .nodes import Retriever
 from .planner import BedrockPlanner
 from .state import EvidenceResponse, Resource, ResourceCandidate
 from .tools import ToolRegistry
 from src.tools.kubernetes import (
+    KubernetesOperationalTools,
     KubernetesSettings,
     discover_kubernetes_resources,
+    get_kubernetes_api,
     verify_kubernetes_resource,
 )
 
@@ -65,4 +69,25 @@ def build_bedrock_intake(
     )
 
 
-__all__ = ["build_bedrock_graph", "build_bedrock_intake"]
+def build_bedrock_assistant_graph(
+    *,
+    llm: BedrockLLM,
+    intake: BedrockIncidentIntake,
+    settings: KubernetesSettings,
+    investigation_graph,
+):
+    """Build the central intent router with bounded operational read tools."""
+    api = get_kubernetes_api(settings)
+    return build_assistant_graph(
+        classifier=IntentClassifier(llm),
+        intake=intake,
+        operational_tools=KubernetesOperationalTools(api, settings),
+        investigation_graph=investigation_graph,
+    )
+
+
+__all__ = [
+    "build_bedrock_assistant_graph",
+    "build_bedrock_graph",
+    "build_bedrock_intake",
+]
