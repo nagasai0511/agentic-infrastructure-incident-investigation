@@ -16,6 +16,7 @@ from .state import (
     ToolCall,
 )
 from .tools import ToolRegistry
+from .tracing import trace_event
 
 Planner = Callable[[InvestigationState], Sequence[ToolCall]]
 Retriever = Callable[[InvestigationState], Sequence[KnowledgeDocument]]
@@ -29,9 +30,27 @@ class KnowledgeRetrievalError(Exception):
 def plan(
     state: InvestigationState, planner: Planner, max_calls: int
 ) -> dict:
-    calls = [ToolCall.model_validate(call) for call in planner(state)]
+    iteration = state["iterations"] + 1
+    trace_event("investigation.planning_started", iteration=iteration)
+    try:
+        calls = [ToolCall.model_validate(call) for call in planner(state)]
+    except Exception as exc:
+        trace_event(
+            "investigation.planning_failed",
+            level=40,
+            iteration=iteration,
+            failure_type=type(exc).__name__,
+            failure_detail=str(exc)[:300],
+        )
+        raise
     if len(calls) > max_calls:
         raise ValueError("Planner exceeded the per-iteration tool call limit")
+    trace_event(
+        "investigation.planning_completed",
+        iteration=iteration,
+        tool_names=[call.tool_name for call in calls],
+        call_count=len(calls),
+    )
     return {"pending_tool_calls": calls, "iterations": state["iterations"] + 1}
 
 
@@ -50,16 +69,43 @@ def collect(state: InvestigationState, registry: ToolRegistry) -> dict:
 
 
 def retrieve(state: InvestigationState, retriever: Retriever) -> dict:
+    trace_event(
+        "knowledge_retrieval.started",
+        evidence_count=len(state["evidence"]),
+        incident_type=(
+            state.get("incident_classification").incident_type
+            if state.get("incident_classification")
+            else None
+        ),
+    )
     try:
         documents = retriever(state)
-    except (KnowledgeRetrievalError, TimeoutError, ConnectionError):
+    except (KnowledgeRetrievalError, TimeoutError, ConnectionError) as exc:
+        trace_event(
+            "knowledge_retrieval.failed",
+            level=40,
+            failure_type=type(exc).__name__,
+        )
         error = "Knowledge retrieval failed."
         return {
             "retrieval_error": error,
             "errors": [*state["errors"], error],
         }
+    except Exception as exc:
+        trace_event(
+            "knowledge_retrieval.failed",
+            level=40,
+            failure_type=type(exc).__name__,
+        )
+        raise
+    sources = [KnowledgeDocument.model_validate(item) for item in documents]
+    trace_event(
+        "knowledge_retrieval.completed",
+        source_count=len(sources),
+        source_titles=[source.title[:120] for source in sources[:10]],
+    )
     return {
-        "knowledge_sources": [KnowledgeDocument.model_validate(item) for item in documents],
+        "knowledge_sources": sources,
         "retrieval_error": None,
     }
 
@@ -127,8 +173,24 @@ def _validate_assessment(
 
 
 def analyze(state: InvestigationState, analyst: Analyst) -> dict:
-    assessment = Assessment.model_validate(analyst(state))
-    _validate_assessment(assessment, state["evidence"], state["knowledge_sources"])
+    trace_event(
+        "investigation.assessment_started",
+        iteration=state["iterations"],
+        evidence_count=len(state["evidence"]),
+        knowledge_count=len(state["knowledge_sources"]),
+    )
+    try:
+        assessment = Assessment.model_validate(analyst(state))
+        _validate_assessment(assessment, state["evidence"], state["knowledge_sources"])
+    except Exception as exc:
+        trace_event(
+            "investigation.assessment_failed",
+            level=40,
+            iteration=state["iterations"],
+            failure_type=type(exc).__name__,
+            failure_detail=str(exc)[:300],
+        )
+        raise
 
     latest = {}
     for call, response in zip(state["tool_calls"], state["evidence"], strict=True):
@@ -156,6 +218,16 @@ def analyze(state: InvestigationState, analyst: Analyst) -> dict:
         confidence = "insufficient"
     elif (missing or assessment.contradictions) and confidence in {"high", "medium"}:
         confidence = "low"
+    trace_event(
+        "investigation.assessment_completed",
+        iteration=state["iterations"],
+        confirmed_fact_count=len(assessment.confirmed_facts),
+        probable_cause_count=len(assessment.probable_causes),
+        recommendation_count=len(assessment.recommendations),
+        missing_information_count=len(missing),
+        contradiction_count=len(assessment.contradictions),
+        confidence=confidence,
+    )
     return {
         "assessment": assessment.model_copy(
             update={"missing_information": missing, "confidence": confidence}
@@ -167,6 +239,14 @@ def finalize(state: InvestigationState) -> dict:
     assessment = state["assessment"]
     if assessment is None:
         raise ValueError("Cannot finalize without an assessment")
+    trace_event(
+        "investigation.completed",
+        iteration_count=state["iterations"],
+        tool_call_count=len(state["tool_calls"]),
+        evidence_count=len(state["evidence"]),
+        knowledge_count=len(state["knowledge_sources"]),
+        confidence=assessment.confidence,
+    )
     return {
         "result": InvestigationResult(
             incident_summary=state["incident_description"],

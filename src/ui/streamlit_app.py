@@ -40,6 +40,12 @@ from src.agent.state import (
     OperationalReport,
     Resource,
 )
+from src.agent.tracing import (
+    begin_request_trace,
+    end_request_trace,
+    fingerprint,
+    trace_event,
+)
 from src.rag.agent_adapter import make_retriever
 from src.rag.embeddings import BGEEmbedder
 from src.rag.store import ChromaStore
@@ -397,6 +403,12 @@ def render_report(result: InvestigationResult, incident_type: str) -> None:
     else:
         st.info("No root cause is confirmed by the successful live evidence.")
 
+    _render_items("Missing Information", _visible_evidence_gaps(result))
+    _render_items(
+        "Contradictions",
+        [item.description for item in assessment.contradictions],
+    )
+
     st.subheader("Evidence Collected")
     if not result.evidence:
         st.caption("No Kubernetes evidence was collected.")
@@ -604,6 +616,43 @@ def _display_error(error: Exception) -> None:
     st.error(_friendly_error(error))
 
 
+def _trace_assistant_response(response: AssistantResponse) -> None:
+    result = response.investigation_result
+    operational = response.operational_report
+    trace_event(
+        "application.request_completed",
+        response_status=response.status,
+        response_sha256=fingerprint(response.model_dump_json()),
+        intent=response.intent_classification.intent,
+        incident_type=(
+            response.incident_preparation.classification.incident_type
+            if response.incident_preparation
+            else None
+        ),
+        resource_kind=(
+            result.affected_resource.kind
+            if result and result.affected_resource
+            else None
+        ),
+        resource_name=(
+            result.affected_resource.name
+            if result and result.affected_resource
+            else None
+        ),
+        investigation_iterations=result.execution.iterations if result else None,
+        tool_call_count=len(result.execution.tool_calls) if result else None,
+        evidence_count=len(result.evidence) if result else None,
+        knowledge_count=len(result.knowledge_sources) if result else None,
+        confidence=result.assessment.confidence if result else None,
+        operational_sections=sorted(operational.summary) if operational else None,
+        clarification_required=(
+            response.incident_preparation.selected_resource is None
+            if response.incident_preparation
+            else False
+        ),
+    )
+
+
 def _candidate_label(candidate) -> str:
     evidence = candidate.evidence
     if candidate.resource.kind == "Pod":
@@ -645,6 +694,7 @@ def _run_selected_investigation(
                 st.session_state["intent_classification"]
             ),
         )
+        _trace_assistant_response(response)
     except Exception:
         st.session_state["investigation_status"] = "failed"
         raise
@@ -728,7 +778,20 @@ def _render_resource_clarification(
 
     if not submitted:
         return
+    request_id, trace_token = begin_request_trace(
+        "resource_clarification",
+        preparation.incident_description,
+    )
+    st.session_state["last_request_trace_id"] = request_id
     if not candidate_id and not resource_name.strip():
+        trace_event(
+            "application.request_failed",
+            level=40,
+            entrypoint="resource_clarification",
+            failure_type="InputValidationError",
+            failure_detail="No discovered resource or manual resource name was selected.",
+        )
+        end_request_trace(trace_token)
         st.error("Select a discovered resource or enter a resource name.")
         return
 
@@ -761,7 +824,16 @@ def _render_resource_clarification(
             type(error).__name__,
             sanitize_for_prompt(str(error), max_chars=800),
         )
+        trace_event(
+            "application.request_failed",
+            level=40,
+            entrypoint="resource_clarification",
+            failure_type=type(error).__name__,
+            failure_detail=sanitize_for_prompt(str(error), max_chars=800),
+        )
         _display_error(error)
+    finally:
+        end_request_trace(trace_token)
 
 
 def main(
@@ -786,7 +858,20 @@ def main(
         submitted = st.form_submit_button("Submit", type="primary")
 
     if submitted:
+        request_id, trace_token = begin_request_trace(
+            "streamlit_submit",
+            description.strip(),
+        )
+        st.session_state["last_request_trace_id"] = request_id
         if not description.strip():
+            trace_event(
+                "application.request_failed",
+                level=40,
+                entrypoint="streamlit_submit",
+                failure_type="InputValidationError",
+                failure_detail="The submitted incident description was empty.",
+            )
+            end_request_trace(trace_token)
             st.error("Enter an infrastructure operations description.")
         else:
             try:
@@ -858,6 +943,7 @@ def main(
                             intent_classification=intent_classification,
                         )
                         _store_assistant_response(response)
+                    _trace_assistant_response(response)
                     if response.status == "clarification":
                         st.session_state["investigation_status"] = "awaiting_resource"
                         status.update(
@@ -890,8 +976,17 @@ def main(
                     type(error).__name__,
                     status_message,
                 )
+                trace_event(
+                    "application.request_failed",
+                    level=40,
+                    entrypoint="streamlit_submit",
+                    failure_type=type(error).__name__,
+                    failure_detail=status_message,
+                )
                 st.session_state["investigation_status"] = "failed"
                 _display_error(error)
+            finally:
+                end_request_trace(trace_token)
 
     _render_resource_clarification(runtime_factory or get_runtime)
 
@@ -921,6 +1016,10 @@ def main(
         except (TypeError, ValueError) as error:
             LOGGER.error("Stored investigation result is invalid (type=%s)", type(error).__name__)
             st.error("The saved investigation result could not be displayed. Run the investigation again.")
+
+    request_id = st.session_state.get("last_request_trace_id")
+    if request_id:
+        st.caption(f"Request trace ID: `{request_id}`")
 
 
 if __name__ == "__main__":

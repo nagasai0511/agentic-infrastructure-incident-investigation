@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import json
 import re
+import time
 from collections.abc import Callable, Sequence
 
 from pydantic import BaseModel, ConfigDict, ValidationError
@@ -20,6 +22,7 @@ from .state import (
     ResourceSelection,
     EvidenceResponse,
 )
+from .tracing import fingerprint, operation_scope, trace_event
 
 _NAME = re.compile(r"^[a-z0-9](?:[-a-z0-9.]*[a-z0-9])?$")
 _LABEL = re.compile(r"^[a-z0-9](?:[-a-z0-9]*[a-z0-9])?$")
@@ -73,10 +76,45 @@ class BedrockIncidentIntake:
             raise ValueError("Enter an incident description.")
 
         classification = self._classify(description.strip())
-        candidates = [
-            ResourceCandidate.model_validate(item)
-            for item in self._discoverer()
-        ]
+        discovery_started = time.perf_counter()
+        trace_event(
+            "kubernetes.discovery_requested",
+            namespace=self._allowed_namespace,
+        )
+        try:
+            candidates = [
+                ResourceCandidate.model_validate(item)
+                for item in self._discoverer()
+            ]
+        except Exception as exc:
+            trace_event(
+                "kubernetes.discovery_failed",
+                level=40,
+                failure_type=type(exc).__name__,
+                failure_code=getattr(exc, "code", None),
+                elapsed_ms=round((time.perf_counter() - discovery_started) * 1000),
+            )
+            raise
+        trace_event(
+            "kubernetes.discovery_response",
+            namespace=self._allowed_namespace,
+            candidate_count=len(candidates),
+            candidate_inventory_sha256=fingerprint(
+                json.dumps(
+                    [
+                        {
+                            "candidate_id": item.candidate_id,
+                            "kind": item.resource.kind,
+                            "name": item.resource.name,
+                        }
+                        for item in candidates
+                    ],
+                    sort_keys=True,
+                    separators=(",", ":"),
+                )
+            ),
+            elapsed_ms=round((time.perf_counter() - discovery_started) * 1000),
+        )
         if any(
             candidate.resource.namespace != self._allowed_namespace
             for candidate in candidates
@@ -150,6 +188,15 @@ class BedrockIncidentIntake:
                 }
             )
         suggested = response.candidate_ids or candidate_ids
+        trace_event(
+            "intake.resource_selection_completed",
+            selected_candidate_id=response.selected_candidate_id,
+            candidate_ids=response.candidate_ids[:40],
+            confidence=response.confidence,
+            incident_type=response.incident_type,
+            selected_resource=selected.name if selected else None,
+            clarification_required=selected is None,
+        )
         return IncidentPreparation(
             incident_description=description.strip(),
             classification=final_classification,
@@ -284,7 +331,37 @@ class BedrockIncidentIntake:
 
         if resource.namespace != self._allowed_namespace:
             raise ResourceSelectionError("Only the approved namespace is allowed.")
-        response = EvidenceResponse.model_validate(self._verifier(resource))
+        verification_started = time.perf_counter()
+        trace_event(
+            "kubernetes.resource_verification_requested",
+            resource_kind=resource.kind,
+            resource_name=resource.name,
+            namespace=resource.namespace,
+        )
+        try:
+            response = EvidenceResponse.model_validate(self._verifier(resource))
+        except Exception as exc:
+            trace_event(
+                "kubernetes.resource_verification_failed",
+                level=40,
+                resource_kind=resource.kind,
+                resource_name=resource.name,
+                namespace=resource.namespace,
+                failure_type=type(exc).__name__,
+                elapsed_ms=round((time.perf_counter() - verification_started) * 1000),
+            )
+            raise
+        trace_event(
+            "kubernetes.resource_verification_response",
+            resource_kind=resource.kind,
+            resource_name=resource.name,
+            namespace=resource.namespace,
+            status=response.status,
+            error_code=response.error.code if response.error else None,
+            evidence_keys=sorted(str(key) for key in response.evidence.keys())[:50],
+            evidence_sha256=fingerprint(response.model_dump_json()),
+            elapsed_ms=round((time.perf_counter() - verification_started) * 1000),
+        )
         if response.resource != resource:
             raise ResourceSelectionError(
                 "Kubernetes verification returned evidence for a different resource."
@@ -314,11 +391,12 @@ class BedrockIncidentIntake:
         return resource
 
     def _classify(self, description: str) -> IncidentClassification:
-        response = self._llm.invoke_json(
-            system_prompt=INCIDENT_CLASSIFICATION_PROMPT,
-            payload={"incident_description": description},
-            output_model=ClassificationResponse,
-        )
+        with operation_scope("incident_classification"):
+            response = self._llm.invoke_json(
+                system_prompt=INCIDENT_CLASSIFICATION_PROMPT,
+                payload={"incident_description": description},
+                output_model=ClassificationResponse,
+            )
         if response.resource_name is not None:
             name = response.resource_name.strip()
             if (
@@ -342,7 +420,7 @@ class BedrockIncidentIntake:
         if resource_kind == "Unknown":
             resource_name = None
         try:
-            return IncidentClassification(
+            classification = IncidentClassification(
                 incident_type=incident_type,
                 incident_type_confidence=response.incident_type_confidence,
                 resource_kind=resource_kind,
@@ -350,6 +428,15 @@ class BedrockIncidentIntake:
                 resource_confidence=response.resource_confidence,
                 rationale=response.rationale[:500],
             )
+            trace_event(
+                "intake.incident_classification_completed",
+                incident_type=classification.incident_type,
+                incident_type_confidence=classification.incident_type_confidence,
+                resource_kind=classification.resource_kind,
+                resource_name=classification.resource_name,
+                resource_confidence=classification.resource_confidence,
+            )
+            return classification
         except ValidationError as exc:
             raise InvalidBedrockResponseError(
                 "Bedrock classification did not match the incident schema."
@@ -362,24 +449,25 @@ class BedrockIncidentIntake:
         candidates: list[ResourceCandidate],
     ) -> ResourceSelection:
         offered = candidates[:_MAX_CANDIDATES_FOR_MODEL]
-        response = self._llm.invoke_json(
-            system_prompt=RESOURCE_SELECTION_PROMPT,
-            payload={
-                "incident_description": description,
-                "classification": classification,
-                "candidate_inventory_truncated": len(candidates) > len(offered),
-                "candidates": [
-                    {
-                        "candidate_id": item.candidate_id,
-                        "kind": item.resource.kind,
-                        "name": item.resource.name,
-                        "evidence": item.evidence,
-                    }
-                    for item in offered
-                ],
-            },
-            output_model=SelectionResponse,
-        )
+        with operation_scope("resource_selection"):
+            response = self._llm.invoke_json(
+                system_prompt=RESOURCE_SELECTION_PROMPT,
+                payload={
+                    "incident_description": description,
+                    "classification": classification,
+                    "candidate_inventory_truncated": len(candidates) > len(offered),
+                    "candidates": [
+                        {
+                            "candidate_id": item.candidate_id,
+                            "kind": item.resource.kind,
+                            "name": item.resource.name,
+                            "evidence": item.evidence,
+                        }
+                        for item in offered
+                    ],
+                },
+                output_model=SelectionResponse,
+            )
         if len(response.candidate_ids) != len(set(response.candidate_ids)):
             raise InvalidBedrockResponseError(
                 "Bedrock returned duplicate resource candidates."
@@ -390,7 +478,16 @@ class BedrockIncidentIntake:
         if response.incident_type_confidence != "high":
             response.incident_type = classification.incident_type
         try:
-            return ResourceSelection.model_validate(response.model_dump())
+            selection = ResourceSelection.model_validate(response.model_dump())
+            trace_event(
+                "intake.resource_selection_model_response",
+                selected_candidate_id=selection.selected_candidate_id,
+                candidate_ids=selection.candidate_ids[:40],
+                confidence=selection.confidence,
+                incident_type=selection.incident_type,
+                incident_type_confidence=selection.incident_type_confidence,
+            )
+            return selection
         except ValidationError as exc:
             raise InvalidBedrockResponseError(
                 "Bedrock resource selection did not match the required schema."

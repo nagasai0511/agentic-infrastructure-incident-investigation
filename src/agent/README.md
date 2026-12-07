@@ -146,6 +146,32 @@ The registry restricts graph-selected tool calls; it is not a sandbox for
 arbitrary Python callbacks. Real model, tool, and retrieval integrations need
 contract agreement and integration testing before use.
 
+## Request tracing
+
+Each Streamlit submission and resource-clarification submission receives a
+unique request ID, shown in the UI as **Trace ID**. Structured JSON log events
+use the same `request_id` across intent classification, discovery, resource
+verification, Bedrock calls, planner correction attempts, Kubernetes reads,
+knowledge retrieval, assessment, and the final response or failure. Bedrock
+events include an invocation ID, operation name, response schema, elapsed time,
+payload and response SHA-256 fingerprints, and the AWS request ID when the
+client exposes it. Planner validation events include bounded tool names and
+resource identifiers plus an argument fingerprint, so a repeated completed
+call can be compared with its correction attempt.
+
+Prompts, model response bodies, container logs, and Kubernetes evidence bodies
+are not written to trace logs. Use the trace ID and fingerprints to correlate
+events without copying incident evidence into application logs. Secret-like
+values are redacted from trace fields. On a systemd deployment, find one
+request's events with:
+
+```bash
+sudo journalctl -u agentic-investigator.service -o cat | grep '"request_id":"TRACE_ID"'
+```
+
+For a foreground Streamlit process, search its terminal output for the same
+`request_id` value.
+
 ## Description-only intake
 
 The Streamlit composition root builds `BedrockIncidentIntake` through

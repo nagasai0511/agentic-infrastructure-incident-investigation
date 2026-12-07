@@ -1,11 +1,14 @@
 """Validated interface for registered read-only evidence tools."""
 
+import json
 import re
+import time
 from collections.abc import Callable, Mapping
 from datetime import datetime, timezone
 from typing import Any
 
 from .state import EvidenceResponse, Resource, ToolCall
+from .tracing import fingerprint, trace_event
 
 Tool = Callable[..., Mapping[str, Any] | EvidenceResponse]
 
@@ -101,10 +104,21 @@ class ToolRegistry:
     def invoke(self, call: ToolCall) -> EvidenceResponse:
         resource = self.validate_call(call)
         arguments = call.arguments
+        started = time.perf_counter()
+        trace_event(
+            "kubernetes_tool.request_sent",
+            tool_name=call.tool_name,
+            resource_kind=resource.kind,
+            resource_name=resource.name,
+            namespace=resource.namespace,
+            arguments_sha256=fingerprint(
+                json.dumps(arguments, sort_keys=True, separators=(",", ":"))
+            ),
+        )
         try:
             response = self._tools[call.tool_name](**arguments)
         except (ToolExecutionError, TimeoutError) as exc:
-            return EvidenceResponse(
+            result = EvidenceResponse(
                 tool_name=call.tool_name,
                 status="error",
                 resource=resource,
@@ -120,9 +134,45 @@ class ToolRegistry:
                     "message": "The evidence tool could not complete the request.",
                 },
             )
-        result = EvidenceResponse.model_validate(response)
-        if result.tool_name != call.tool_name or result.resource != resource:
-            raise ValueError("Tool response does not match the requested resource")
-        if result.status == "error" and result.error is None:
-            raise ValueError("Error evidence must include error details")
+            response = result
+        except Exception as exc:
+            trace_event(
+                "kubernetes_tool.request_failed",
+                level=40,
+                tool_name=call.tool_name,
+                resource_kind=resource.kind,
+                resource_name=resource.name,
+                namespace=resource.namespace,
+                failure_type=type(exc).__name__,
+                elapsed_ms=round((time.perf_counter() - started) * 1000),
+            )
+            raise
+        try:
+            result = EvidenceResponse.model_validate(response)
+            if result.tool_name != call.tool_name or result.resource != resource:
+                raise ValueError("Tool response does not match the requested resource")
+            if result.status == "error" and result.error is None:
+                raise ValueError("Error evidence must include error details")
+        except Exception as exc:
+            trace_event(
+                "kubernetes_tool.response_invalid",
+                level=40,
+                tool_name=call.tool_name,
+                resource_name=resource.name,
+                failure_type=type(exc).__name__,
+                elapsed_ms=round((time.perf_counter() - started) * 1000),
+            )
+            raise
+        trace_event(
+            "kubernetes_tool.response_received",
+            tool_name=call.tool_name,
+            resource_kind=resource.kind,
+            resource_name=resource.name,
+            namespace=resource.namespace,
+            status=result.status,
+            evidence_keys=sorted(str(key) for key in result.evidence.keys())[:50],
+            evidence_sha256=fingerprint(result.model_dump_json()),
+            error_code=result.error.code if result.error else None,
+            elapsed_ms=round((time.perf_counter() - started) * 1000),
+        )
         return result

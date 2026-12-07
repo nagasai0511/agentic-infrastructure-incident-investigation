@@ -25,6 +25,9 @@ incident investigator.
   rule applies. The application remains read-only and does not apply the change.
 - Preserved and included Sai's repeated-planner-call recovery changes, related
   tests, and documentation updates.
+- Added correlated request tracing from the latest main branch: request IDs are
+  assigned to submissions and resource clarifications, shown in the UI, and
+  included in structured logs across the investigation flow.
 - Fixed an invalid pytest fixture parameter in the analyst tests.
 
 ## Example Finding
