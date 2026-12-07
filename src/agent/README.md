@@ -62,11 +62,14 @@ The central assistant retries the full request once, after a five-second delay,
 when Bedrock reports a retryable throttle. This applies to both new submissions
 and clarified investigations; other invocation and validation failures remain
 explicit.
-The required output JSON schema is included in the trusted system message;
-malformed output is rejected rather than silently repaired. An assessment with
-an invalid evidence JSON pointer, unsupported diagnostic claim, invalid
-recommendation citation, or unsupported contradiction receives one bounded
-correction attempt.
+The required output JSON schema is included in the trusted system message.
+When an assessment response is invalid JSON or fails the `Assessment` schema,
+the analyst makes one bounded correction attempt using only schema-known
+top-level fields and error types; it never logs or resends the failed response
+body. If the corrected response is still invalid, the investigation fails
+explicitly. An otherwise valid assessment with an invalid evidence JSON
+pointer, unsupported diagnostic claim, invalid recommendation citation, or
+unsupported contradiction also receives one bounded correction attempt.
 The model receives a bounded list of valid pointers for successful evidence
 records. If a corrected diagnosis, recommendation, or contradiction remains
 unsupported, it is omitted and the missing evidence is reported with low or
@@ -158,7 +161,9 @@ verification, Bedrock calls, planner correction attempts, Kubernetes reads,
 knowledge retrieval, assessment, and the final response or failure. Bedrock
 events include an invocation ID, operation name, response schema, elapsed time,
 payload and response SHA-256 fingerprints, and the AWS request ID when the
-client exposes it. Planner validation events include bounded tool names and
+client exposes it. Schema validation events include safe top-level field names
+and error types without logging response contents. Planner validation events
+include bounded tool names and
 resource identifiers plus an argument fingerprint, so a repeated completed
 call can be compared with its correction attempt.
 
