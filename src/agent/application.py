@@ -12,6 +12,7 @@ from .intent import IntentClassifier
 from .nodes import Retriever
 from .planner import BedrockPlanner
 from .state import EvidenceResponse, Resource, ResourceCandidate
+from .summary import BedrockInvestigationSummarizer
 from .tools import ToolRegistry
 from src.tools.kubernetes import (
     KubernetesOperationalTools,
@@ -83,6 +84,7 @@ def build_bedrock_assistant_graph(
         intake=intake,
         operational_tools=KubernetesOperationalTools(api, settings),
         investigation_graph=investigation_graph,
+        summarizer=BedrockInvestigationSummarizer(llm),
     )
 
 

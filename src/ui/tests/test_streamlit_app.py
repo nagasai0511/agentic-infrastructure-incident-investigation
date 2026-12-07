@@ -18,6 +18,7 @@ from src.agent.state import (
     IncidentPreparation,
     IntentClassification,
     InvestigationResult,
+    InvestigationSummary,
     KnowledgeDocument,
     Recommendation,
     Resource,
@@ -37,6 +38,12 @@ def app_main_for_test(runtime):
     from src.ui.streamlit_app import main
 
     main(runtime_factory=lambda: runtime)
+
+
+def report_for_test(result, summary, summary_error=None):
+    from src.ui.streamlit_app import render_report
+
+    render_report(result, "CrashLoopBackOff", summary=summary, summary_error=summary_error)
 
 
 def main_app_for_runtime(runtime):
@@ -194,8 +201,9 @@ class StubIntentClassifier:
 
 
 class StubOperationalTools:
-    def __init__(self):
+    def __init__(self, *, node_error_code=None):
         self.calls = []
+        self.node_error_code = node_error_code
 
     def _response(self, name, kind):
         return EvidenceResponse(
@@ -222,6 +230,16 @@ class StubOperationalTools:
 
     def list_nodes(self):
         self.calls.append("nodes")
+        if self.node_error_code:
+            return EvidenceResponse(
+                tool_name="list_nodes",
+                status="error",
+                resource=Resource(kind="NodeList", namespace="cluster", name="all"),
+                evidence={},
+                source="mock",
+                collected_at=NOW,
+                error={"code": self.node_error_code, "message": "Node list failed."},
+            )
         return self._response("list_nodes", "NodeList")
 
     def list_warning_events(self, **_filters):
@@ -237,6 +255,7 @@ def make_runtime(
     followup_intents=None,
     clarification_question=None,
     classification_calls=None,
+    node_error_code=None,
 ):
     planned_calls = planned_calls if planned_calls is not None else []
     graph = build_mock_graph(planned_calls)
@@ -262,7 +281,7 @@ def make_runtime(
         )
         for value in intent_values
     ]
-    operational_tools = StubOperationalTools()
+    operational_tools = StubOperationalTools(node_error_code=node_error_code)
     assistant_graph = build_assistant_graph(
         classifier=StubIntentClassifier(classifications, classification_calls),
         intake=intake,
@@ -378,9 +397,40 @@ def test_operational_request_renders_status_without_incident_workflow():
 
     assert any(item.value == "Infrastructure Status" for item in app.header)
     assert any(item.value == "Pod Status by Node" for item in app.subheader)
+    overview = app.table[0].value
+    assert overview["Metric"].tolist() == [
+        "Total pods",
+        "Pods - Running",
+        "Pods - Pending",
+        "Pods - Failed",
+        "Pods - Succeeded",
+        "Pods - Unknown",
+        "Not Ready",
+        "Pods with restart activity",
+    ]
+    assert overview["Count"].tolist() == [0, 0, 0, 0, 0, 0, 0, 0]
     assert "latest_operational_report" in app.session_state
     assert "latest_investigation" not in app.session_state
     assert planner_calls == []
+    assert not app.exception
+
+
+@pytest.mark.parametrize(
+    ("error_code", "expected_message"),
+    [
+        ("FORBIDDEN", "Kubernetes denied the application's request to list cluster-scoped nodes"),
+        ("API_TIMEOUT", "list_nodes: API_TIMEOUT"),
+    ],
+)
+def test_cluster_health_explains_node_collection_failure(error_code, expected_message):
+    runtime, _ = make_runtime(intent="CLUSTER_HEALTH", node_error_code=error_code)
+    app = main_app_for_runtime(runtime).run()
+    app.text_area[0].set_value("Check overall cluster health.")
+    app.button[0].click().run()
+
+    assert any(expected_message in item.value for item in app.warning)
+    assert any("Partial:" in item.value for item in app.info)
+    assert any(item.value == "Infrastructure Overview" for item in app.subheader)
     assert not app.exception
 
 
@@ -791,12 +841,85 @@ def test_report_renders_findings_evidence_knowledge_and_citations():
     rendered = "\n".join(item.value for item in app.text)
     assert "The pod is in CrashLoopBackOff." in rendered
     assert "Review the pod status." in rendered
-    assert any(item.label == "Evidence 1: get_pod_details — Pod/checkout (success)" for item in app.expander)
-    assert any(item.label == "Knowledge 1: CrashLoop guide" for item in app.expander)
+    assert any(item.label == "Evidence details" for item in app.expander)
+    assert any(item.label == "Knowledge details" for item in app.expander)
+    assert "Evidence 1: get_pod_details" in rendered
+    assert "Knowledge 1: CrashLoop guide" in rendered
     assert any(
         "AI-generated recommendations" in item.value
         for item in app.info
     )
+    assert not app.exception
+
+
+def test_report_displays_synthesized_summaries_with_citations_and_details():
+    evidence = EvidenceResponse(
+        tool_name="get_pod_details",
+        status="success",
+        resource=Resource(kind="Pod", namespace=APPROVED_NAMESPACE, name="checkout"),
+        evidence={"phase": "Running"},
+        source="kubernetes_api",
+        collected_at=NOW,
+        error=None,
+    )
+    knowledge = KnowledgeDocument(
+        title="CrashLoop guide",
+        section="Logs",
+        source="knowledge_base/crashloop.md",
+        metadata={},
+        content="Inspect previous container logs for startup errors.",
+    )
+    result = make_result(evidence=[evidence], knowledge=[knowledge])
+    summary = InvestigationSummary(
+        evidence=[
+            Finding(
+                statement="The pod is running.",
+                evidence_refs=[{"evidence_index": 0, "json_pointer": "/phase"}],
+                knowledge_refs=[],
+            )
+        ],
+        knowledge=[
+            Finding(
+                statement="Review previous container logs.",
+                evidence_refs=[],
+                knowledge_refs=[0],
+            )
+        ],
+    )
+    app = AppTest.from_function(report_for_test, args=(result, summary)).run()
+
+    rendered = "\n".join(item.value for item in app.text)
+    captions = "\n".join(item.value for item in app.caption)
+    assert "The pod is running." in rendered
+    assert "Review previous container logs." in rendered
+    assert "Evidence 1: get_pod_details" in captions
+    assert "Knowledge 1: CrashLoop guide" in captions
+    assert [item.label for item in app.expander] == ["Evidence details", "Knowledge details"]
+    assert not app.exception
+
+
+def test_report_shows_summary_failure_and_preserves_evidence_details():
+    evidence = EvidenceResponse(
+        tool_name="get_pod_details",
+        status="success",
+        resource=Resource(kind="Pod", namespace=APPROVED_NAMESPACE, name="checkout"),
+        evidence={"phase": "Running"},
+        source="kubernetes_api",
+        collected_at=NOW,
+        error=None,
+    )
+    app = AppTest.from_function(
+        report_for_test,
+        args=(
+            make_result(evidence=[evidence]),
+            None,
+            "The investigation summary could not be generated.",
+        ),
+    ).run()
+
+    assert any("summary could not be generated" in item.value for item in app.warning)
+    assert any(item.label == "Evidence details" for item in app.expander)
+    assert any("Evidence 1: get_pod_details" in item.value for item in app.text)
     assert not app.exception
 
 

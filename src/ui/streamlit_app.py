@@ -37,6 +37,7 @@ from src.agent.state import (
     IntentClassification,
     IncidentPreparation,
     InvestigationResult,
+    InvestigationSummary,
     OperationalReport,
     Resource,
 )
@@ -279,7 +280,12 @@ def _fallback_diagnostic_steps(
     return steps
 
 
-def render_report(result: InvestigationResult, incident_type: str) -> None:
+def render_report(
+    result: InvestigationResult,
+    incident_type: str,
+    summary: InvestigationSummary | None = None,
+    summary_error: str | None = None,
+) -> None:
     st.header("Investigation Report")
     resource = result.affected_resource
     if resource:
@@ -361,40 +367,75 @@ def render_report(result: InvestigationResult, incident_type: str) -> None:
     st.subheader("Evidence Collected")
     if not result.evidence:
         st.caption("No Kubernetes evidence was collected.")
-    for index, evidence in enumerate(result.evidence, start=1):
-        label = (
-            f"Evidence {index}: {evidence.tool_name} — "
-            f"{evidence.resource.kind}/{evidence.resource.name} "
-            f"({evidence.status})"
+    else:
+        counts = {
+            status: sum(item.status == status for item in result.evidence)
+            for status in ("success", "insufficient", "error")
+        }
+        st.caption(
+            f"{len(result.evidence)} evidence records: {counts['success']} successful, "
+            f"{counts['insufficient']} insufficient, {counts['error']} failed."
         )
-        with st.expander(label):
-            st.caption(
-                f"Namespace: {evidence.resource.namespace} | "
-                f"Source: {evidence.source} | "
-                f"Collected: {evidence.collected_at.astimezone().strftime('%Y-%m-%d %H:%M:%S %Z')}"
-            )
-            st.json(evidence.evidence)
-            if evidence.error:
-                error_messages = {
-                    "NOT_FOUND": "The requested Kubernetes resource was not found.",
-                    "AUTHENTICATION_FAILED": "Kubernetes authentication failed.",
-                    "FORBIDDEN": "The read-only identity is not authorized for this request.",
-                    "API_TIMEOUT": "The Kubernetes API request timed out.",
-                    "API_UNAVAILABLE": "The Kubernetes API is unavailable.",
-                }
-                safe_message = error_messages.get(
-                    evidence.error.code,
-                    "The evidence tool could not complete this read request.",
+        if summary and summary.evidence:
+            for finding in summary.evidence:
+                st.text(f"• {finding.statement}")
+                st.caption(_citation_labels(finding.evidence_refs, [], result))
+        else:
+            st.caption("No evidence summary is available; review the details below.")
+        with st.expander("Evidence details"):
+            for index, evidence in enumerate(result.evidence, start=1):
+                st.text(
+                    f"Evidence {index}: {evidence.tool_name} — "
+                    f"{evidence.resource.kind}/{evidence.resource.name} "
+                    f"({evidence.status})"
                 )
-                st.warning(f"{evidence.error.code}: {safe_message}")
+                st.caption(
+                    f"Namespace: {evidence.resource.namespace} | "
+                    f"Source: {evidence.source} | "
+                    f"Collected: {evidence.collected_at.astimezone().strftime('%Y-%m-%d %H:%M:%S %Z')}"
+                )
+                st.json(evidence.evidence)
+                if evidence.error:
+                    error_messages = {
+                        "NOT_FOUND": "The requested Kubernetes resource was not found.",
+                        "AUTHENTICATION_FAILED": "Kubernetes authentication failed.",
+                        "FORBIDDEN": "The read-only identity is not authorized for this request.",
+                        "API_TIMEOUT": "The Kubernetes API request timed out.",
+                        "API_UNAVAILABLE": "The Kubernetes API is unavailable.",
+                    }
+                    safe_message = error_messages.get(
+                        evidence.error.code,
+                        "The evidence tool could not complete this read request.",
+                    )
+                    st.warning(f"{evidence.error.code}: {safe_message}")
 
     st.subheader("Retrieved Troubleshooting Knowledge")
     if not result.knowledge_sources:
         st.caption("No relevant troubleshooting knowledge was retrieved.")
-    for index, source in enumerate(result.knowledge_sources, start=1):
-        with st.expander(f"Knowledge {index}: {source.title}"):
-            st.caption(f"Source: {source.source} | Section: {source.section or 'Unavailable'}")
-            st.text(source.content[:2_000])
+    else:
+        if summary and summary.knowledge:
+            for finding in summary.knowledge:
+                st.text(f"• {finding.statement}")
+                st.caption(_citation_labels([], finding.knowledge_refs, result))
+        else:
+            st.caption("No knowledge summary is available; review the details below.")
+        with st.expander("Knowledge details"):
+            for index, source in enumerate(result.knowledge_sources, start=1):
+                st.text(f"Knowledge {index}: {source.title}")
+                st.caption(f"Source: {source.source} | Section: {source.section or 'Unavailable'}")
+                st.text(source.content[:2_000])
+    if summary_error:
+        st.warning(summary_error)
+    if summary and (
+        len(result.assessment.confirmed_facts) > 10
+        or len(result.knowledge_sources) > 10
+        or any(len(source.content) > 800 for source in result.knowledge_sources[:10])
+    ):
+        st.caption(
+            "The summaries use at most 10 confirmed facts and 10 knowledge "
+            "passages, limited to 800 characters per passage. Review the details "
+            "for additional material."
+        )
     st.info(_REMINDER)
 
 
@@ -412,16 +453,19 @@ def render_operational_report(report: OperationalReport) -> None:
     pods = summary.get("pods", {})
     if "pods" in summary:
         st.subheader("Infrastructure Overview")
-        st.json(
+        overview_rows = [
+            {"Metric": "Total pods", "Count": pods.get("total", 0)},
+            *(
+                {"Metric": f"Pods - {phase}", "Count": count}
+                for phase, count in pods.get("by_phase", {}).items()
+            ),
+            {"Metric": "Not Ready", "Count": pods.get("not_ready", 0)},
             {
-                "Total pods": pods.get("total", 0),
-                "Pod phases": pods.get("by_phase", {}),
-                "Not Ready": pods.get("not_ready", 0),
-                "Pods with restart activity": pods.get(
-                    "with_restart_activity", 0
-                ),
-            }
-        )
+                "Metric": "Pods with restart activity",
+                "Count": pods.get("with_restart_activity", 0),
+            },
+        ]
+        st.table(overview_rows)
         st.subheader("Pod Status by Node")
         st.table(pods.get("by_node", []))
         if pods.get("issues"):
@@ -484,10 +528,18 @@ def render_operational_report(report: OperationalReport) -> None:
     if errors:
         st.subheader("Unavailable Data")
         for error in errors:
-            st.warning(
-                f"{error.get('source')}: {error.get('code')} — "
-                f"{error.get('message')}"
-            )
+            if error.get("source") == "list_nodes" and error.get("code") == "FORBIDDEN":
+                st.warning(
+                    "Node information is unavailable because Kubernetes denied "
+                    "the application's request to list cluster-scoped nodes. "
+                    "Ask a cluster administrator to review the ServiceAccount's "
+                    "read-only node permissions. Other collected data remains available."
+                )
+            else:
+                st.warning(
+                    f"{error.get('source')}: {error.get('code')} — "
+                    f"{error.get('message')}"
+                )
     st.caption(
         "Operational status is based on collected API evidence; it does not "
         "include CPU or memory utilization."
@@ -1017,9 +1069,23 @@ def main(
     if stored_result:
         try:
             result = InvestigationResult.model_validate(stored_result)
+            assistant_value = st.session_state.get("assistant_response")
+            assistant_response = (
+                AssistantResponse.model_validate(assistant_value)
+                if assistant_value
+                else None
+            )
             render_report(
                 result,
                 st.session_state.get("latest_incident_type", "Unknown / Other"),
+                summary=(
+                    assistant_response.investigation_summary
+                    if assistant_response
+                    else None
+                ),
+                summary_error=(
+                    assistant_response.summary_error if assistant_response else None
+                ),
             )
         except (TypeError, ValueError) as error:
             LOGGER.error("Stored investigation result is invalid (type=%s)", type(error).__name__)
