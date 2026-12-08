@@ -161,9 +161,7 @@ def _probe_details(probe: Any) -> dict[str, Any] | None:
                         "scheme": getattr(candidate, "scheme", None),
                     }
                 )
-            elif action_name == "tcp_socket":
-                action["port"] = getattr(candidate, "port", None)
-            elif action_name == "grpc":
+            elif action_name in {"tcp_socket", "grpc"}:
                 action["port"] = getattr(candidate, "port", None)
             # Deliberately omit exec commands, HTTP headers and action hosts.
             break

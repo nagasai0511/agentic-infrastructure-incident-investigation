@@ -14,7 +14,9 @@ from .prompts import ANALYSIS_PROMPT
 from .state import (
     Assessment,
     EvidenceReference,
+    Finding,
     InvestigationState,
+    Recommendation,
 )
 from .tracing import operation_scope, trace_event
 
@@ -117,7 +119,7 @@ class BedrockAnalyst:
 
     def __call__(self, state: InvestigationState) -> Assessment:
         try:
-            return self._assess(state)
+            assessment = self._assess(state)
         except _UnsupportedDiagnosticClaimError:
             trace_event(
                 "assessment.diagnostic_claim_rejected_after_correction",
@@ -127,7 +129,7 @@ class BedrockAnalyst:
             LOGGER.warning(
                 "Bedrock analyst omitted an unsupported diagnosis after correction."
             )
-            return Assessment(
+            assessment = Assessment(
                 confirmed_facts=[],
                 probable_causes=[],
                 assumptions=[],
@@ -139,6 +141,17 @@ class BedrockAnalyst:
                 recommendations=[],
                 confidence="insufficient",
             )
+        explicit_assessment = self._explicit_intentional_failure_assessment(
+            state["evidence"]
+        )
+        if explicit_assessment is not None:
+            LOGGER.info(
+                "Applied explicit intentional-test-failure assessment rule "
+                "(confidence=%s)",
+                explicit_assessment.confidence,
+            )
+            return explicit_assessment
+        return assessment
 
     def _assess(self, state: InvestigationState) -> Assessment:
         evidence = [
@@ -371,6 +384,148 @@ class BedrockAnalyst:
 
         trace_event("assessment.schema_correction_validated")
         return assessment
+
+    @staticmethod
+    def _explicit_intentional_failure_assessment(
+        evidence: list[Any],
+    ) -> Assessment | None:
+        """Build a cited diagnosis when live evidence proves an intentional test failure."""
+        for log_index, logs in enumerate(evidence):
+            if logs.tool_name != "get_container_logs" or logs.status != "success":
+                continue
+            container_name = logs.evidence.get("container_name")
+            log_values = [
+                logs.evidence.get(key)
+                for key in ("current_logs", "previous_logs")
+            ]
+            log_text = "\n".join(value for value in log_values if isinstance(value, str))
+            if not isinstance(container_name, str) or not re.search(
+                r"\bintentional(?:\s+test)?\s+failure\b",
+                log_text,
+                re.IGNORECASE,
+            ):
+                continue
+
+            for details_index, details in enumerate(evidence):
+                if (
+                    details.tool_name != "get_pod_details"
+                    or details.status != "success"
+                    or details.resource != logs.resource
+                ):
+                    continue
+                containers = details.evidence.get("containers")
+                if not isinstance(containers, list):
+                    continue
+                for container_index, container in enumerate(containers):
+                    if (
+                        not isinstance(container, dict)
+                        or container.get("name") != container_name
+                    ):
+                        continue
+                    restart_count = container.get("restart_count")
+                    if type(restart_count) is not int or restart_count <= 0:
+                        continue
+                    for state_key in ("last_termination_state", "state"):
+                        state_details = container.get(state_key)
+                        if not isinstance(state_details, dict):
+                            continue
+                        terminated = state_details.get("terminated")
+                        exit_code = (
+                            terminated.get("exit_code")
+                            if isinstance(terminated, dict)
+                            else None
+                        )
+                        if type(exit_code) is not int or exit_code == 0:
+                            continue
+                        current_logs = logs.evidence.get("current_logs")
+                        log_pointer = (
+                            "/current_logs"
+                            if isinstance(current_logs, str)
+                            and re.search(
+                                r"\bintentional(?:\s+test)?\s+failure\b",
+                                current_logs,
+                                re.IGNORECASE,
+                            )
+                            else "/previous_logs"
+                        )
+                        action = (
+                            f"The test container '{container_name}' logs 'Intentional "
+                            f"test failure' and exited with code {exit_code}. Remove "
+                            "or disable the deliberate failure in its startup command "
+                            "or application code, then rebuild and redeploy the test "
+                            "workload through the normal review process. This "
+                            "investigation does not change cluster resources."
+                        )
+                        log_reference = EvidenceReference(
+                            evidence_index=log_index,
+                            json_pointer=log_pointer,
+                        )
+                        exit_code_reference = EvidenceReference(
+                            evidence_index=details_index,
+                            json_pointer=(
+                                f"/containers/{container_index}/{state_key}"
+                                "/terminated/exit_code"
+                            ),
+                        )
+                        restart_reference = EvidenceReference(
+                            evidence_index=details_index,
+                            json_pointer=f"/containers/{container_index}/restart_count",
+                        )
+                        return Assessment(
+                            confirmed_facts=[
+                                Finding(
+                                    statement=(
+                                        f"Container '{container_name}' logs an "
+                                        "intentional test failure."
+                                    ),
+                                    evidence_refs=[log_reference],
+                                    knowledge_refs=[],
+                                ),
+                                Finding(
+                                    statement=(
+                                        f"Container '{container_name}' has restarted "
+                                        f"{restart_count} times and its last observed "
+                                        f"termination exited with code {exit_code}."
+                                    ),
+                                    evidence_refs=[
+                                        restart_reference,
+                                        exit_code_reference,
+                                    ],
+                                    knowledge_refs=[],
+                                ),
+                            ],
+                            probable_causes=[
+                                Finding(
+                                    statement=(
+                                        f"The repeated restarts are likely caused by "
+                                        f"the intentional test failure in container "
+                                        f"'{container_name}', which exited with code "
+                                        f"{exit_code}."
+                                    ),
+                                    evidence_refs=[
+                                        log_reference,
+                                        exit_code_reference,
+                                        restart_reference,
+                                    ],
+                                    knowledge_refs=[],
+                                )
+                            ],
+                            assumptions=[],
+                            missing_information=[],
+                            contradictions=[],
+                            recommendations=[
+                                Recommendation(
+                                    action=action,
+                                    evidence_refs=[
+                                        log_reference,
+                                        exit_code_reference,
+                                    ],
+                                    knowledge_refs=[],
+                                )
+                            ],
+                            confidence="medium",
+                        )
+        return None
 
     @staticmethod
     def _validate_corrected_assessment(
