@@ -443,27 +443,8 @@ def _render_report_details(
     st.text(result.incident_summary)
 
     assessment = result.assessment
-    st.subheader("Diagnostic Steps")
-    if not assessment.recommendations:
-        steps = _fallback_diagnostic_steps(result)
-        if steps:
-            st.caption(
-                "No evidence-supported recommendations were returned. These "
-                "read-only checks target the missing evidence; they are not a "
-                "confirmed diagnosis or fix."
-            )
-            for action, command, sources in steps:
-                st.text(f"• {action}")
-                st.code(command, language="bash")
-                if sources:
-                    st.caption("Based on: " + "; ".join(sources))
-        else:
-            st.caption(
-                "No supported recommendation or resource-specific diagnostic "
-                "check is available. Confirm the affected resource and evidence "
-                "before assigning a cause."
-            )
-    else:
+    st.subheader("Recommendations")
+    if assessment.recommendations:
         for recommendation in assessment.recommendations:
             st.text(f"• {recommendation.action}")
             st.caption(
@@ -473,6 +454,23 @@ def _render_report_details(
                     result,
                 )
             )
+    else:
+        st.caption(
+            "No evidence-supported recommendation was returned. Review the "
+            "affected resource and available evidence before choosing a fix."
+        )
+        steps = _fallback_diagnostic_steps(result)
+        if steps:
+            st.subheader("Diagnostic Steps")
+            st.caption(
+                "These read-only checks target missing evidence; they are "
+                "not a confirmed diagnosis or fix."
+            )
+            for action, command, sources in steps:
+                st.text(f"• {action}")
+                st.code(command, language="bash")
+                if sources:
+                    st.caption("Based on: " + "; ".join(sources))
 
     st.subheader("Confirmed Facts")
     if not assessment.confirmed_facts:
