@@ -71,7 +71,11 @@ explicitly. An otherwise valid assessment with an invalid evidence JSON
 pointer, unsupported diagnostic claim, invalid recommendation citation, or
 unsupported contradiction also receives one bounded correction attempt.
 The model receives a bounded list of valid pointers for successful evidence
-records. If a corrected diagnosis, recommendation, or contradiction remains
+records. Pointer correction feedback identifies the failing section, item,
+reference index, and pointer in the untrusted correction context. Missing
+fields, malformed pointers, and out-of-range list pointers all use the same
+single correction attempt; paths are never guessed or silently broadened to
+whole-record citations. If a corrected diagnosis, recommendation, or contradiction remains
 unsupported, it is omitted and the missing evidence is reported with low or
 insufficient confidence. Invalid pointers still fail explicitly.
 

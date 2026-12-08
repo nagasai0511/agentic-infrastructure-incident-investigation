@@ -461,7 +461,7 @@ def test_unknown_request_clarification_routes_to_pod_status_and_retains_original
     ]
     assert not app.selectbox
     app.text_area[1].set_value("Show all pod statuses.")
-    app.button[1].click().run()
+    next(button for button in app.button if button.label == "Submit Clarification").click().run()
 
     combined = f"{original}\n\nClarification: Show all pod statuses."
     assert classifier_calls == [original, combined]
@@ -492,7 +492,7 @@ def test_unknown_request_clarification_routes_to_pod_investigation():
     app.text_area[0].set_value(original)
     app.button[0].click().run()
     app.text_area[1].set_value("The checkout pod is repeatedly restarting.")
-    app.button[1].click().run()
+    next(button for button in app.button if button.label == "Submit Clarification").click().run()
 
     combined = (
         f"{original}\n\nClarification: "
@@ -521,7 +521,7 @@ def test_unknown_request_supports_a_second_clarification_round():
     app.button[0].click().run()
 
     app.text_area[1].set_value("I mean Kubernetes workload status.")
-    app.button[1].click().run()
+    next(button for button in app.button if button.label == "Submit Clarification").click().run()
     assert [item.label for item in app.text_area] == [
         "Incident / Operations Description",
         "Your clarification",
@@ -530,7 +530,7 @@ def test_unknown_request_supports_a_second_clarification_round():
     assert any(item.value == "What do you want checked?" for item in app.info)
 
     app.text_area[1].set_value("Show all pods.")
-    app.button[1].click().run()
+    next(button for button in app.button if button.label == "Submit Clarification").click().run()
 
     combined = (
         f"{original}\n\nClarification: I mean Kubernetes workload status."
@@ -558,7 +558,7 @@ def test_empty_intent_clarification_is_rejected_without_reclassifying():
     app = main_app_for_runtime(runtime).run()
     app.text_area[0].set_value("Can you check this?")
     app.button[0].click().run()
-    app.button[1].click().run()
+    next(button for button in app.button if button.label == "Submit Clarification").click().run()
 
     assert any(
         "Enter a clarification before submitting." in item.value
@@ -640,11 +640,11 @@ def test_ambiguous_resource_prompts_and_resumes_with_original_description():
         item.value for item in app.caption
     )
     assert len(app.selectbox[0].options) == 3
-    app.button[0].click().run()
+    next(button for button in app.button if button.label == "Submit").click().run()
     assert runtime.intake.prepare_calls == 1
     assert app.text_area[0].value == description
     app.selectbox[0].select(candidates[1].candidate_id)
-    app.button[1].click().run()
+    next(button for button in app.button if button.label == "Continue investigation").click().run()
 
     assert runtime.intake.verified == [candidates[1].resource]
     assert planner_calls[0][0] == description
@@ -756,7 +756,7 @@ def test_no_discovered_resources_offers_manual_resource_fallback():
     assert "Manual resource name" in [item.label for item in app.text_input]
     app.selectbox[1].select("Pod")
     app.text_input[0].set_value("frontend-manual")
-    app.button[1].click().run()
+    next(button for button in app.button if button.label == "Continue investigation").click().run()
 
     assert runtime.intake.verified == [
         Resource(
@@ -784,7 +784,7 @@ def test_clarification_verification_failure_is_shown_safely():
     app.button[0].click().run()
     app.selectbox[1].select("Pod")
     app.text_input[0].set_value("missing-pod")
-    app.button[1].click().run()
+    next(button for button in app.button if button.label == "Continue investigation").click().run()
 
     assert any("not found in online-boutique" in item.value for item in app.error)
     assert "latest_investigation" not in app.session_state
@@ -816,6 +816,47 @@ def test_empty_evidence_and_knowledge_render_with_fallback_messages():
     captions = [item.value for item in app.caption]
     assert "No Kubernetes evidence was collected." in captions
     assert "No relevant troubleshooting knowledge was retrieved." in captions
+    assert not app.exception
+
+
+def test_results_sidebar_collapses_and_reopens_across_reruns():
+    app = AppTest.from_file(str(APP_PATH))
+    app.session_state["latest_investigation"] = make_result().model_dump(mode="json")
+    app.session_state["latest_incident_type"] = "CrashLoopBackOff"
+    app.session_state["last_request_trace_id"] = "request-123"
+    app.run()
+
+    assert app.session_state["results_sidebar_collapsed"] is False
+    assert {item.label for item in app.button} == {"Submit", "<"}
+    left, right = app.get("column")
+    assert left.weight == pytest.approx(1 / 5)
+    assert right.weight == pytest.approx(4 / 5)
+    assert [item.value for item in left.subheader] == [
+        "Contradictions",
+        "Evidence Collected",
+        "Retrieved Troubleshooting Knowledge",
+    ]
+    assert any("request-123" in item.value for item in left.caption)
+    assert right.title[0].value == "Agentic Infrastructure Incident Investigator"
+    assert any(button.label == "Submit" for button in right.button)
+    assert any(item.value == "Investigation Report" for item in right.header)
+
+    app.button(key="collapse_results_sidebar").click().run()
+
+    assert app.session_state["results_sidebar_collapsed"] is True
+    assert {item.label for item in app.button} == {"Submit", ">"}
+    assert not any(item.value == "Contradictions" for item in app.subheader)
+    assert not any("request-123" in item.value for item in app.caption)
+    assert any(item.value == "Investigation Report" for item in app.header)
+
+    app.run()
+    assert app.session_state["results_sidebar_collapsed"] is True
+
+    app.button(key="expand_results_sidebar").click().run()
+
+    assert app.session_state["results_sidebar_collapsed"] is False
+    assert any(item.value == "Contradictions" for item in app.subheader)
+    assert any("request-123" in item.value for item in app.caption)
     assert not app.exception
 
 

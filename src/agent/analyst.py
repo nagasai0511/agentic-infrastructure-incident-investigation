@@ -251,7 +251,9 @@ class BedrockAnalyst:
             else:
                 correction_guidance = (
                     "Use only keys and list indexes present in "
-                    "valid_evidence_pointers for that record; do not guess paths."
+                    "valid_evidence_pointers for that record; do not guess paths. "
+                    "correction_context.invalid_evidence_references identifies "
+                    "the section, item, and reference indexes needing correction."
                 )
             correction_prompt = (
                 ANALYSIS_PROMPT
@@ -278,6 +280,9 @@ class BedrockAnalyst:
                         "correction_context": {
                             "validation_error": str(exc),
                             "failed_assessment": assessment.model_dump(mode="json"),
+                            "invalid_evidence_references": (
+                                self._invalid_evidence_references(assessment, evidence)
+                            ),
                         },
                     },
                     output_model=Assessment,
@@ -295,6 +300,42 @@ class BedrockAnalyst:
             knowledge_offset=knowledge_offset,
         )
         return assessment
+
+    @staticmethod
+    def _invalid_evidence_references(
+        assessment: Assessment,
+        evidence: list[Any],
+    ) -> list[dict[str, str | int]]:
+        invalid: list[dict[str, str | int]] = []
+        for section in (
+            "confirmed_facts",
+            "probable_causes",
+            "assumptions",
+            "recommendations",
+            "contradictions",
+        ):
+            for item_index, item in enumerate(getattr(assessment, section)):
+                for reference_index, ref in enumerate(item.evidence_refs):
+                    if (
+                        not 0 <= ref.evidence_index < len(evidence)
+                        or not ref.json_pointer
+                    ):
+                        continue
+                    try:
+                        BedrockAnalyst._resolve_pointer(
+                            evidence[ref.evidence_index].evidence, ref.json_pointer
+                        )
+                    except _InvalidEvidencePointerError:
+                        invalid.append(
+                            {
+                                "section": section,
+                                "item_index": item_index,
+                                "reference_index": reference_index,
+                                "evidence_index": ref.evidence_index,
+                                "json_pointer": ref.json_pointer,
+                            }
+                        )
+        return invalid
 
     def _correct_schema_invalid_assessment(
         self,
@@ -877,7 +918,7 @@ class BedrockAnalyst:
             elif isinstance(value, list) and re.fullmatch(r"0|[1-9][0-9]*", part):
                 index = int(part)
                 if index >= len(value):
-                    raise InvalidBedrockResponseError(
+                    raise _InvalidEvidencePointerError(
                         "Bedrock assessment contains an out-of-range evidence JSON pointer."
                     )
                 value = value[index]
