@@ -11,6 +11,7 @@ from .state import (
     Assessment,
     EvidenceReference,
     InvestigationState,
+    Recommendation,
 )
 
 _MAX_ANALYSIS_EVIDENCE = 6
@@ -262,6 +263,113 @@ class BedrockAnalyst:
             knowledge_count=len(knowledge),
             knowledge_offset=knowledge_offset,
         )
+        assessment = self._add_intentional_failure_action(
+            assessment,
+            state["evidence"],
+        )
+        return assessment
+
+    @staticmethod
+    def _add_intentional_failure_action(
+        assessment: Assessment,
+        evidence: list[Any],
+    ) -> Assessment:
+        """Use explicit failure evidence to replace generic diagnostic actions."""
+        intentional_cause = any(
+            re.search(
+                r"\b(?:intentional(?:ly)?|deliberate)\b",
+                cause.statement,
+                re.IGNORECASE,
+            )
+            for cause in assessment.probable_causes
+        )
+        if not intentional_cause:
+            return assessment
+
+        for log_index, logs in enumerate(evidence):
+            if logs.tool_name != "get_container_logs" or logs.status != "success":
+                continue
+            container_name = logs.evidence.get("container_name")
+            log_values = [
+                logs.evidence.get(key)
+                for key in ("current_logs", "previous_logs")
+            ]
+            log_text = "\n".join(value for value in log_values if isinstance(value, str))
+            if not isinstance(container_name, str) or not re.search(
+                r"intentional.{0,30}fail|fail.{0,30}intentional",
+                log_text,
+                re.IGNORECASE,
+            ):
+                continue
+
+            for details_index, details in enumerate(evidence):
+                if (
+                    details.tool_name != "get_pod_details"
+                    or details.status != "success"
+                    or details.resource != logs.resource
+                ):
+                    continue
+                containers = details.evidence.get("containers")
+                if not isinstance(containers, list):
+                    continue
+                for container_index, container in enumerate(containers):
+                    if (
+                        not isinstance(container, dict)
+                        or container.get("name") != container_name
+                    ):
+                        continue
+                    for state_key in ("last_termination_state", "state"):
+                        state_details = container.get(state_key)
+                        if not isinstance(state_details, dict):
+                            continue
+                        terminated = state_details.get("terminated")
+                        exit_code = (
+                            terminated.get("exit_code")
+                            if isinstance(terminated, dict)
+                            else None
+                        )
+                        if type(exit_code) is not int or exit_code == 0:
+                            continue
+                        current_logs = logs.evidence.get("current_logs")
+                        log_pointer = (
+                            "/current_logs"
+                            if isinstance(current_logs, str)
+                            and re.search(
+                                r"intentional.{0,30}fail|fail.{0,30}intentional",
+                                current_logs,
+                                re.IGNORECASE,
+                            )
+                            else "/previous_logs"
+                        )
+                        action = (
+                            f"The {container_name} container logs an intentional "
+                            f"failure and exits with code {exit_code}. Remove or "
+                            "disable the deliberate failure in that test container's "
+                            "startup command or application code, then rebuild and "
+                            "redeploy the test workload through the normal review "
+                            "process. This investigation does not change cluster "
+                            "resources."
+                        )
+                        recommendation = Recommendation(
+                            action=action,
+                            evidence_refs=[
+                                EvidenceReference(
+                                    evidence_index=log_index,
+                                    json_pointer=log_pointer,
+                                ),
+                                EvidenceReference(
+                                    evidence_index=details_index,
+                                    json_pointer=(
+                                        f"/containers/{container_index}/{state_key}"
+                                        "/terminated/exit_code"
+                                    ),
+                                ),
+                            ],
+                            knowledge_refs=[],
+                        )
+                        return assessment.model_copy(
+                            update={"recommendations": [recommendation]}
+                        )
         return assessment
 
     @staticmethod

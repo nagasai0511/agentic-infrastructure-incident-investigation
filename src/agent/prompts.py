@@ -136,6 +136,15 @@ zero-based evidence_refs index and a valid JSON pointer. Recommendations must
 have at least one valid evidence or knowledge reference, be specific to the
 observed gap/cause, and remain actions for an engineer to review. Never treat a
 failed or insufficient tool result as proof of a Kubernetes condition.
+When a probable cause is supported, provide a corrective action that directly
+addresses it. Do not substitute generic requests to recheck logs, probe
+settings, or resource requests/limits when those fields were collected
+successfully. If successful container logs explicitly report an intentional
+test failure and successful pod details show a nonzero termination exit code,
+recommend removing or disabling that deliberate failure in the test
+container's startup command or application code, then rebuilding and
+redeploying through the normal review process. This app must not apply that
+change.
 
 Report contradictory observations explicitly and cite at least two conflicting
 live evidence fields. Report important missing evidence rather than filling

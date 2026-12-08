@@ -519,6 +519,72 @@ def parsed_kube_response(tool_name, evidence):
     return EvidenceResponse.model_validate(kube_response(tool_name, evidence))
 
 
+def test_analyst_returns_cause_specific_action_for_intentional_test_failure():
+    model = SequenceChatModel(
+        [
+            assessment_json(
+                causes=[
+                    {
+                        "statement": (
+                            "The test container is restarting because it fails "
+                            "intentionally."
+                        ),
+                        "evidence_refs": [
+                            {"evidence_index": 1, "json_pointer": "/current_logs"}
+                        ],
+                        "knowledge_refs": [],
+                    }
+                ],
+                recommendations=[
+                    {
+                        "action": "Review the container logs for further errors.",
+                        "evidence_refs": [
+                            {"evidence_index": 1, "json_pointer": "/current_logs"}
+                        ],
+                        "knowledge_refs": [],
+                    }
+                ],
+                confidence="medium",
+            )
+        ]
+    )
+    investigation_state = state(
+        evidence=[
+            parsed_kube_response(
+                "get_pod_details",
+                {
+                    "containers": [
+                        {
+                            "name": "test",
+                            "last_termination_state": {
+                                "terminated": {"exit_code": 1}
+                            },
+                        }
+                    ]
+                },
+            ),
+            parsed_kube_response(
+                "get_container_logs",
+                {
+                    "container_name": "test",
+                    "current_logs": "Intentional test failure",
+                },
+            ),
+        ]
+    )
+
+    result = BedrockAnalyst(BedrockLLM(model))(investigation_state)
+
+    action = result.recommendations[0]
+    assert "Remove or disable the deliberate failure" in action.action
+    assert "rebuild and redeploy" in action.action
+    assert [ref.evidence_index for ref in action.evidence_refs] == [1, 0]
+    assert [ref.json_pointer for ref in action.evidence_refs] == [
+        "/current_logs",
+        "/containers/0/last_termination_state/terminated/exit_code",
+    ]
+
+
 @pytest.mark.parametrize(
     ("statement", "reason"),
     [
