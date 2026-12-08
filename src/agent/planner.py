@@ -106,7 +106,9 @@ class BedrockPlanner:
                 "previous_tool_calls. If no uncompleted read-only call can help, "
                 "return an empty calls list."
             )
-            with operation_scope(f"planner_correction_iteration_{state['iterations'] + 1}"):
+            with operation_scope(
+                f"planner_correction_iteration_{state['iterations'] + 1}"
+            ):
                 response = self._llm.invoke_json(
                     system_prompt=correction_prompt,
                     payload={
@@ -119,7 +121,12 @@ class BedrockPlanner:
                     output_model=PlannerResponse,
                 )
             try:
-                calls = self._validate_calls(response, state, registered_tools)
+                calls = self._validate_calls(
+                    response,
+                    state,
+                    registered_tools,
+                    suppress_repeated_calls=True,
+                )
                 trace_event(
                     "planner.correction_validated",
                     iteration=state["iterations"] + 1,
@@ -127,44 +134,6 @@ class BedrockPlanner:
                 )
                 return calls
             except InvalidBedrockResponseError as retry_error:
-                if "repeated completed tool call" in str(retry_error):
-                    filtered_calls = self._drop_repeated_calls(
-                        response.calls,
-                        state,
-                    )
-                    dropped_count = len(response.calls) - len(filtered_calls)
-                    LOGGER.warning(
-                        "Dropped %d repeated planner call(s) after correction.",
-                        dropped_count,
-                    )
-                    try:
-                        calls = self._validate_calls(
-                            response.model_copy(update={"calls": filtered_calls}),
-                            state,
-                            registered_tools,
-                        )
-                        trace_event(
-                            "planner.correction_validated",
-                            iteration=state["iterations"] + 1,
-                            calls=self._call_summaries(calls),
-                        )
-                        return calls
-                    except InvalidBedrockResponseError as final_error:
-                        trace_event(
-                            "planner.correction_rejected",
-                            level=40,
-                            iteration=state["iterations"] + 1,
-                            failure_type=type(final_error).__name__,
-                            failure_detail=str(final_error)[:300],
-                            validation=getattr(
-                                final_error, "diagnostic", {"code": "invalid_plan"}
-                            ),
-                            proposed_calls=self._raw_call_summaries(response.calls),
-                        )
-                        raise InvalidBedrockResponseError(
-                            "Bedrock planner returned an invalid tool call after one "
-                            f"correction attempt ({final_error})"
-                        ) from final_error
                 trace_event(
                     "planner.correction_rejected",
                     level=40,
@@ -180,37 +149,6 @@ class BedrockPlanner:
                     "Bedrock planner returned an invalid tool call after one "
                     f"correction attempt ({retry_error})"
                 ) from retry_error
-
-    @staticmethod
-    def _drop_repeated_calls(
-        planned_calls: list[dict[str, JsonValue]],
-        state: InvestigationState,
-    ) -> list[dict[str, JsonValue]]:
-        """Drop duplicate requests while leaving every other call for validation."""
-        seen_calls = {
-            json.dumps(
-                {"tool_name": call.tool_name, "arguments": call.arguments},
-                sort_keys=True,
-                separators=(",", ":"),
-            )
-            for call in state["tool_calls"]
-        }
-        filtered_calls = []
-        for item in planned_calls:
-            try:
-                call = ToolCall.model_validate(item, extra="forbid")
-            except ValidationError:
-                filtered_calls.append(item)
-                continue
-            fingerprint = json.dumps(
-                {"tool_name": call.tool_name, "arguments": call.arguments},
-                sort_keys=True,
-                separators=(",", ":"),
-            )
-            if fingerprint not in seen_calls:
-                filtered_calls.append(item)
-                seen_calls.add(fingerprint)
-        return filtered_calls
 
     @staticmethod
     def _raw_call_summaries(calls: list[dict[str, JsonValue]]) -> list[dict[str, Any]]:
@@ -249,6 +187,8 @@ class BedrockPlanner:
         response: PlannerResponse,
         state: InvestigationState,
         registered_tools: dict[str, tuple[str, ...]],
+        *,
+        suppress_repeated_calls: bool = False,
     ) -> list[ToolCall]:
         if len(response.calls) > self._max_calls:
             raise _PlannerCallValidationError(
@@ -292,6 +232,13 @@ class BedrockPlanner:
                     separators=(",", ":"),
                 )
                 if fingerprint in seen_calls:
+                    if suppress_repeated_calls:
+                        trace_event(
+                            "planner.repeated_call_ignored",
+                            iteration=state["iterations"] + 1,
+                            call=self._call_summaries([call])[0],
+                        )
+                        continue
                     raise ValueError("Tool call repeats an already completed request.")
             except (ValidationError, ValueError, KeyError) as exc:
                 diagnostic: dict[str, Any] = {

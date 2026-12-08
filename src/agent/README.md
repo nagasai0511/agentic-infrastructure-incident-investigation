@@ -58,11 +58,18 @@ are parsed as JSON and validated against existing Pydantic schemas. Truncated,
 malformed, incomplete, or out-of-range output fails explicitly rather than
 producing a successful assessment. No other LLM provider
 or automatic provider fallback is implemented.
-The required output JSON schema is included in the trusted system message;
-malformed output is rejected rather than silently repaired. An assessment with
-an invalid evidence JSON pointer, unsupported diagnostic claim, invalid
-recommendation citation, or unsupported contradiction receives one bounded
-correction attempt.
+The central assistant retries the full request once, after a five-second delay,
+when Bedrock reports a retryable throttle. This applies to both new submissions
+and clarified investigations; other invocation and validation failures remain
+explicit.
+The required output JSON schema is included in the trusted system message.
+When an assessment response is invalid JSON or fails the `Assessment` schema,
+the analyst makes one bounded correction attempt using only schema-known
+top-level fields and error types; it never logs or resends the failed response
+body. If the corrected response is still invalid, the investigation fails
+explicitly. An otherwise valid assessment with an invalid evidence JSON
+pointer, unsupported diagnostic claim, invalid recommendation citation, or
+unsupported contradiction also receives one bounded correction attempt.
 The model receives a bounded list of valid pointers for successful evidence
 records. If a corrected diagnosis, recommendation, or contradiction remains
 unsupported, it is omitted and the missing evidence is reported with low or
@@ -114,13 +121,12 @@ incident description. The tests provide complete mock usage examples.
 
 The planner returns `ToolCall` objects; the registry validates the tool name,
 namespace, arguments, and response against the Kubernetes evidence contract.
-Bedrock receives exact JSON argument schemas for the registered tools,
-including required fields and configured log bounds. Planner rejection traces
-report validation categories and argument names without recording values.
-An invalid planner response receives one bounded correction attempt, and the
-registry revalidates every corrected call before any tool can execute.
-Repeated completed calls are discarded after correction; any remaining calls
-are validated again, and an all-duplicate plan becomes an empty call list.
+Bedrock receives exact JSON argument schemas for registered tools, including
+required fields and configured log bounds. Planner rejection traces report
+validation categories and argument names without recording argument values.
+An invalid planner response receives one bounded correction attempt. Completed
+calls repeated in that corrected response are logged and ignored; remaining
+calls are revalidated by the registry before any tool can execute.
 The retriever returns `KnowledgeDocument` objects; this is a provisional
 agent-facing shape that must be agreed with the RAG owner. The analyst returns
 an `Assessment` with references into the current evidence and knowledge lists.
@@ -158,10 +164,12 @@ verification, Bedrock calls, planner correction attempts, Kubernetes reads,
 knowledge retrieval, assessment, and the final response or failure. Bedrock
 events include an invocation ID, operation name, response schema, elapsed time,
 payload and response SHA-256 fingerprints, and the AWS request ID when the
-client exposes it. Planner validation events include bounded tool names and
-resource identifiers, argument names, and validation categories plus an
-argument fingerprint, so invalid fields and repeated completed calls can be
-compared with their correction attempts without logging argument values.
+client exposes it. Schema validation events include safe top-level field names
+and error types without logging response contents. Planner validation events
+include bounded tool names and resource identifiers, argument names, and
+validation categories plus an argument fingerprint, so invalid fields and
+repeated completed calls can be compared with correction attempts without
+logging argument values.
 
 Prompts, model response bodies, container logs, and Kubernetes evidence bodies
 are not written to trace logs. Use the trace ID and fingerprints to correlate

@@ -34,6 +34,12 @@ requests and coordinate incident investigation.
 10. Unknown intent returns a clarification question without accessing cluster
     resources.
 
+For completed incident investigations, the assistant graph also requests a
+bounded Bedrock summary of confirmed facts and retrieved knowledge. Summaries
+retain citations and do not treat knowledge as live evidence. If summary
+generation fails, the investigation report remains available with a warning
+and its underlying evidence and knowledge.
+
 ## 4. Initial Kubernetes Tool Interfaces
 
 - get_pod_details(namespace, pod_name)

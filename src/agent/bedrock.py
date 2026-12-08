@@ -60,6 +60,19 @@ class InvalidBedrockResponseError(BedrockError):
     """Bedrock returned content that did not match the required schema."""
 
 
+class BedrockSchemaValidationError(InvalidBedrockResponseError):
+    """Bedrock returned JSON that could not be validated against its schema."""
+
+    def __init__(
+        self,
+        message: str,
+        *,
+        validation_issues: list[dict[str, str | int]] | None = None,
+    ) -> None:
+        super().__init__(message)
+        self.validation_issues = tuple(validation_issues or ())
+
+
 class IncompleteBedrockResponseError(InvalidBedrockResponseError):
     """Bedrock stopped before completing the requested structured response."""
 
@@ -472,6 +485,31 @@ class BedrockLLM:
             parsed = json.loads(text)
             result = output_model.model_validate(parsed, extra="forbid")
         except (json.JSONDecodeError, ValidationError, TypeError, ValueError) as exc:
+            if isinstance(exc, ValidationError):
+                validation_issues = [
+                    {
+                        "field": (
+                            str(issue["loc"][0])
+                            if issue.get("loc")
+                            and isinstance(issue["loc"][0], str)
+                            and issue["loc"][0] in output_model.model_fields
+                            else "unknown"
+                        ),
+                        "type": str(issue["type"])[:100],
+                    }
+                    for issue in exc.errors(
+                        include_input=False,
+                        include_context=False,
+                    )[:20]
+                ]
+            elif isinstance(exc, json.JSONDecodeError):
+                validation_issues = [
+                    {"type": "invalid_json", "position": exc.pos}
+                ]
+            else:
+                validation_issues = [
+                    {"type": type(exc).__name__[:100]}
+                ]
             trace_event(
                 "bedrock.response_invalid",
                 level=logging.ERROR,
@@ -480,10 +518,12 @@ class BedrockLLM:
                 response_sha256=response_sha256,
                 failure_type=type(exc).__name__,
                 failure_code="SCHEMA_VALIDATION_FAILED",
+                validation_issues=validation_issues,
                 elapsed_ms=round((time.perf_counter() - started) * 1000),
             )
-            raise InvalidBedrockResponseError(
-                "Bedrock response was not valid JSON matching the required schema."
+            raise BedrockSchemaValidationError(
+                "Bedrock response was not valid JSON matching the required schema.",
+                validation_issues=validation_issues,
             ) from exc
         trace_event(
             "bedrock.response_validated",

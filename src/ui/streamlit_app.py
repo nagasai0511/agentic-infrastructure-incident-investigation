@@ -37,6 +37,7 @@ from src.agent.state import (
     IntentClassification,
     IncidentPreparation,
     InvestigationResult,
+    InvestigationSummary,
     OperationalReport,
     Resource,
 )
@@ -200,146 +201,87 @@ def _render_items(title: str, items: list[str]) -> None:
         st.text(f"• {item}")
 
 
-def _evidence_label(result: InvestigationResult, tool_name: str) -> str | None:
-    for index, item in enumerate(result.evidence, start=1):
-        if item.tool_name == tool_name:
-            return f"Evidence {index}: {tool_name} ({item.status})"
-    return None
-
-
-def _knowledge_label(result: InvestigationResult, incident_type: str) -> str | None:
-    normalized_type = incident_type.casefold()
-    for index, source in enumerate(result.knowledge_sources, start=1):
-        issue_type = str(source.metadata.get("issue_type", "")).casefold()
-        if issue_type == normalized_type or normalized_type in source.title.casefold():
-            return f"Knowledge {index}: {source.title}"
-    return None
-
-
-def _fallback_next_steps(
-    incident_type: str,
+def _fallback_diagnostic_steps(
     result: InvestigationResult,
-) -> list[tuple[str, str]]:
-    """Show concise, read-only diagnostics when the model cannot cite a fix."""
-    def evidence_succeeded(tool_name: str) -> bool:
-        return any(
-            item.tool_name == tool_name and item.status == "success"
-            for item in result.evidence
+) -> list[tuple[str, str, list[str]]]:
+    """Build bounded read-only checks when the analyst has no supported actions."""
+    resource = result.affected_resource
+    if resource is None:
+        return []
+
+    evidence_labels: dict[str, list[str]] = {}
+    for index, evidence in enumerate(result.evidence, start=1):
+        evidence_labels.setdefault(evidence.tool_name, []).append(
+            f"Evidence {index}: {evidence.tool_name} ({evidence.status})"
         )
 
-    def evidence_status(tool_name: str) -> str | None:
-        return next(
-            (item.status for item in result.evidence if item.tool_name == tool_name),
+    gaps = [item.casefold() for item in result.assessment.missing_information]
+    steps: list[tuple[str, str, list[str]]] = []
+    if resource.kind == "Pod":
+        steps.append(
+            (
+                "Inspect the pod's last termination reason, exit code, restart count, "
+                "and probe state.",
+                f"kubectl describe pod {resource.name} -n {resource.namespace}",
+                evidence_labels.get("get_pod_details", []),
+            )
+        )
+        if any("previous" in gap or "container logs" in gap for gap in gaps):
+            steps.append(
+                (
+                    "Read logs from the previous container termination.",
+                    "kubectl logs "
+                    f"{resource.name} -n {resource.namespace} "
+                    "--previous --all-containers=true --tail=100",
+                    evidence_labels.get("get_container_logs", []),
+                )
+            )
+        events = next(
+            (
+                item
+                for item in result.evidence
+                if item.tool_name == "get_pod_events"
+            ),
             None,
         )
-
-    details = _evidence_label(result, "get_pod_details")
-    logs = _evidence_label(result, "get_container_logs")
-    events = _evidence_label(result, "get_pod_events")
-    deployment = _evidence_label(result, "get_deployment_details")
-    guide = _knowledge_label(result, incident_type)
-
-    if incident_type == "CrashLoopBackOff":
-        actions = []
-        if not evidence_succeeded("get_pod_details"):
-            actions.append(
+        if events is None or events.status != "success" or any(
+            "event" in gap for gap in gaps
+        ):
+            steps.append(
                 (
-                    "Collect the pod's termination reason, exit code, restart "
-                    "count, resource settings, and probe configuration.",
-                    details or "Kubernetes pod details were not successfully collected.",
+                    "Check recent events for this pod. If none are returned, verify "
+                    "event availability and read access in the namespace.",
+                    "kubectl get events "
+                    f"-n {resource.namespace} "
+                    f"--field-selector involvedObject.name={resource.name} "
+                    "--sort-by=.lastTimestamp",
+                    evidence_labels.get("get_pod_events", []),
                 )
             )
-        if not evidence_succeeded("get_container_logs"):
-            actions.append(
+    elif resource.kind == "Deployment":
+        steps.extend(
+            [
                 (
-                    "Collect current and previous container logs for the failing "
-                    "container.",
-                    logs or "Container logs were not successfully collected.",
-                )
-            )
-        if not evidence_succeeded("get_pod_events"):
-            event_status = evidence_status("get_pod_events")
-            event_action = (
-                "Pod events were insufficient; verify event availability and "
-                "read-only event access in the namespace."
-                if event_status == "insufficient"
-                else "Collect recent pod events to check for restart, probe, or "
-                "dependency failures."
-            )
-            actions.append(
+                    "Inspect rollout conditions and replica counts.",
+                    f"kubectl describe deployment {resource.name} "
+                    f"-n {resource.namespace}",
+                    evidence_labels.get("get_deployment_details", []),
+                ),
                 (
-                    event_action,
-                    events or "Pod events were not successfully collected.",
-                )
-            )
-        return actions
-
-    if incident_type == "ImagePullBackOff":
-        return [
-            (
-                "Compare the pod's image repository and tag with the image-pull "
-                "event reason; do not expose registry secret values.",
-                "; ".join(item for item in (details, events, guide) if item),
-            ),
-            (
-                "If events are unavailable, recheck event collection and read-only "
-                "event access before changing image or registry configuration.",
-                "; ".join(item for item in (events, guide) if item),
-            ),
-        ]
-
-    if incident_type == "OOMKilled":
-        return [
-            (
-                "Verify the last termination reason and exit code, then compare "
-                "memory usage with the container's configured limit.",
-                "; ".join(item for item in (details, logs, guide) if item),
-            ),
-            (
-                "Review previous-container logs for the workload active just before "
-                "termination; consider a resource change only if OOMKilled is confirmed.",
-                "; ".join(item for item in (logs, guide) if item),
-            ),
-        ]
-
-    if incident_type == "Pending Pod":
-        return [
-            (
-                "Check scheduling event reasons and compare the pod's resource "
-                "requests, selectors, and tolerations with available nodes.",
-                "; ".join(item for item in (details, events, guide) if item),
-            ),
-            (
-                "If events were insufficient, verify event-read access and retry the "
-                "read before changing scheduling settings.",
-                "; ".join(item for item in (events, guide) if item),
-            ),
-        ]
-
-    if incident_type == "Deployment Failure":
-        return [
-            (
-                "Compare desired, updated, ready, and available replicas with the "
-                "deployment conditions.",
-                "; ".join(item for item in (deployment, guide) if item),
-            ),
-            (
-                "Inspect related pod events and termination details; use the specific "
-                "failure reason to choose a corrective change.",
-                "; ".join(item for item in (details, events, guide) if item),
-            ),
-        ]
-
-    return [
-        (
-            "Review successful live evidence and repeat any insufficient read before "
-            "choosing a corrective change.",
-            "; ".join(item for item in (details, logs, events, deployment) if item),
+                    "Check recent events for this deployment.",
+                    "kubectl get events "
+                    f"-n {resource.namespace} "
+                    f"--field-selector involvedObject.name={resource.name} "
+                    "--sort-by=.lastTimestamp",
+                    evidence_labels.get("get_pod_events", []),
+                ),
+            ]
         )
-    ]
+    return steps
 
 
 def _visible_evidence_gaps(result: InvestigationResult) -> list[str]:
+    """Hide internal validation hints and summarize unavailable evidence."""
     internal_messages = (
         "Bedrock's diagnostic claim could not be validated",
         "Bedrock recommendations did not cite",
@@ -354,10 +296,7 @@ def _visible_evidence_gaps(result: InvestigationResult) -> list[str]:
             continue
         if "Verify the relevant pod or deployment condition" in item:
             continue
-        if (
-            "event" in item.casefold()
-            and "get_pod_events" in unavailable_tools
-        ):
+        if "event" in item.casefold() and "get_pod_events" in unavailable_tools:
             continue
         if item not in gaps:
             gaps.append(item)
@@ -376,32 +315,80 @@ def _visible_evidence_gaps(result: InvestigationResult) -> list[str]:
     return gaps[:3]
 
 
-def render_report(result: InvestigationResult, incident_type: str) -> None:
+def render_report(
+    result: InvestigationResult,
+    incident_type: str,
+    summary: InvestigationSummary | None = None,
+    summary_error: str | None = None,
+) -> None:
     st.header("Investigation Report")
     resource = result.affected_resource
-    st.markdown(
-        f"**Affected resource:** "
-        f"{resource.kind}/{resource.name} in {resource.namespace}"
-        if resource
-        else "**Affected resource:** unavailable"
-    )
+    if resource:
+        st.markdown(
+            f"**Affected resource:** {resource.kind}/{resource.name} "
+            f"in {resource.namespace}"
+        )
+    else:
+        st.markdown("**Affected resource:** Unavailable")
     st.caption(
-        f"Incident type: {incident_type} · Confidence: {result.assessment.confidence} · "
+        f"{incident_type} · Confidence: {result.assessment.confidence} · "
         f"{result.execution.completed_at.astimezone().strftime('%Y-%m-%d %H:%M:%S %Z')}"
     )
-    with st.expander("Incident description"):
-        st.write(result.incident_summary)
+    st.text(result.incident_summary)
 
     assessment = result.assessment
-    if assessment.confirmed_facts or assessment.probable_causes:
-        st.subheader("Findings")
-        for finding in assessment.confirmed_facts + assessment.probable_causes:
-            st.text(f"• {finding.statement}")
+    st.subheader("Diagnostic Steps")
+    if not assessment.recommendations:
+        steps = _fallback_diagnostic_steps(result)
+        if steps:
             st.caption(
-                _citation_labels(finding.evidence_refs, finding.knowledge_refs, result)
+                "No evidence-supported recommendations were returned. These "
+                "read-only checks target the missing evidence; they are not a "
+                "confirmed diagnosis or fix."
+            )
+            for action, command, sources in steps:
+                st.text(f"• {action}")
+                st.code(command, language="bash")
+                if sources:
+                    st.caption("Based on: " + "; ".join(sources))
+        else:
+            st.caption(
+                "No supported recommendation or resource-specific diagnostic "
+                "check is available. Confirm the affected resource and evidence "
+                "before assigning a cause."
             )
     else:
-        st.info("No root cause is confirmed by the successful live evidence.")
+        for recommendation in assessment.recommendations:
+            st.text(f"• {recommendation.action}")
+            st.caption(
+                _citation_labels(
+                    recommendation.evidence_refs,
+                    recommendation.knowledge_refs,
+                    result,
+                )
+            )
+
+    st.subheader("Confirmed Facts")
+    if not assessment.confirmed_facts:
+        st.caption(
+            "No successful live evidence supported a confirmed fact after "
+            "validation; the incident description alone is not proof."
+        )
+    for finding in assessment.confirmed_facts:
+        st.text(f"• {finding.statement}")
+        st.caption(
+            _citation_labels(finding.evidence_refs, finding.knowledge_refs, result)
+        )
+
+    st.subheader("Probable Root Causes")
+    st.caption(f"Confidence: {assessment.confidence}")
+    if not assessment.probable_causes:
+        st.caption("No probable root cause was reported.")
+    for finding in assessment.probable_causes:
+        st.text(f"• {finding.statement}")
+        st.caption(
+            _citation_labels(finding.evidence_refs, finding.knowledge_refs, result)
+        )
 
     _render_items("Missing Information", _visible_evidence_gaps(result))
     _render_items(
@@ -412,78 +399,75 @@ def render_report(result: InvestigationResult, incident_type: str) -> None:
     st.subheader("Evidence Collected")
     if not result.evidence:
         st.caption("No Kubernetes evidence was collected.")
-    for index, evidence in enumerate(result.evidence, start=1):
-        label = (
-            f"Evidence {index}: {evidence.tool_name} — "
-            f"{evidence.resource.kind}/{evidence.resource.name} "
-            f"({evidence.status})"
+    else:
+        counts = {
+            status: sum(item.status == status for item in result.evidence)
+            for status in ("success", "insufficient", "error")
+        }
+        st.caption(
+            f"{len(result.evidence)} evidence records: {counts['success']} successful, "
+            f"{counts['insufficient']} insufficient, {counts['error']} failed."
         )
-        with st.expander(label):
-            st.caption(
-                f"Namespace: {evidence.resource.namespace} | "
-                f"Source: {evidence.source} | "
-                f"Collected: {evidence.collected_at.astimezone().strftime('%Y-%m-%d %H:%M:%S %Z')}"
-            )
-            st.json(evidence.evidence)
-            if evidence.error:
-                error_messages = {
-                    "NOT_FOUND": "The requested Kubernetes resource was not found.",
-                    "AUTHENTICATION_FAILED": "Kubernetes authentication failed.",
-                    "FORBIDDEN": "The read-only identity is not authorized for this request.",
-                    "API_TIMEOUT": "The Kubernetes API request timed out.",
-                    "API_UNAVAILABLE": "The Kubernetes API is unavailable.",
-                }
-                safe_message = error_messages.get(
-                    evidence.error.code,
-                    "The evidence tool could not complete this read request.",
+        if summary and summary.evidence:
+            for finding in summary.evidence:
+                st.text(f"• {finding.statement}")
+                st.caption(_citation_labels(finding.evidence_refs, [], result))
+        else:
+            st.caption("No evidence summary is available; review the details below.")
+        with st.expander("Evidence details"):
+            for index, evidence in enumerate(result.evidence, start=1):
+                st.text(
+                    f"Evidence {index}: {evidence.tool_name} — "
+                    f"{evidence.resource.kind}/{evidence.resource.name} "
+                    f"({evidence.status})"
                 )
-                st.warning(f"{evidence.error.code}: {safe_message}")
+                st.caption(
+                    f"Namespace: {evidence.resource.namespace} | "
+                    f"Source: {evidence.source} | "
+                    f"Collected: {evidence.collected_at.astimezone().strftime('%Y-%m-%d %H:%M:%S %Z')}"
+                )
+                st.json(evidence.evidence)
+                if evidence.error:
+                    error_messages = {
+                        "NOT_FOUND": "The requested Kubernetes resource was not found.",
+                        "AUTHENTICATION_FAILED": "Kubernetes authentication failed.",
+                        "FORBIDDEN": "The read-only identity is not authorized for this request.",
+                        "API_TIMEOUT": "The Kubernetes API request timed out.",
+                        "API_UNAVAILABLE": "The Kubernetes API is unavailable.",
+                    }
+                    safe_message = error_messages.get(
+                        evidence.error.code,
+                        "The evidence tool could not complete this read request.",
+                    )
+                    st.warning(f"{evidence.error.code}: {safe_message}")
 
     st.subheader("Retrieved Troubleshooting Knowledge")
     if not result.knowledge_sources:
         st.caption("No relevant troubleshooting knowledge was retrieved.")
-    for index, source in enumerate(result.knowledge_sources, start=1):
-        with st.expander(f"Knowledge {index}: {source.title}"):
-            st.caption(f"Source: {source.source} | Section: {source.section or 'Unavailable'}")
-            st.text(source.content[:2_000])
-
-    gaps = _visible_evidence_gaps(result)
-    if gaps or assessment.contradictions:
-        with st.expander("Evidence gaps and contradictions"):
-            for item in gaps:
-                st.text(f"• {item}")
-            for item in assessment.contradictions:
-                st.text(f"• Contradiction: {item.description}")
-
-    if assessment.recommendations:
-        st.subheader("Recommended Actions")
-        for recommendation in assessment.recommendations:
-            st.text(f"• {recommendation.action}")
-            st.caption(
-                _citation_labels(
-                    recommendation.evidence_refs,
-                    recommendation.knowledge_refs,
-                    result,
-                )
-            )
     else:
-        st.subheader("Next Diagnostic Steps")
-        next_steps = _fallback_next_steps(incident_type, result)
-        if next_steps:
-            st.caption(
-                "These read-only evidence checks were not completed successfully "
-                "by the application."
-            )
+        if summary and summary.knowledge:
+            for finding in summary.knowledge:
+                st.text(f"• {finding.statement}")
+                st.caption(_citation_labels([], finding.knowledge_refs, result))
         else:
-            st.caption(
-                "The registered read-only checks completed. Bedrock did not return "
-                "a supported diagnosis or corrective action; review the evidence "
-                "collected above before deciding what to change."
-            )
-        for action, citations in next_steps:
-            st.text(f"• {action}")
-            if citations:
-                st.caption(citations)
+            st.caption("No knowledge summary is available; review the details below.")
+        with st.expander("Knowledge details"):
+            for index, source in enumerate(result.knowledge_sources, start=1):
+                st.text(f"Knowledge {index}: {source.title}")
+                st.caption(f"Source: {source.source} | Section: {source.section or 'Unavailable'}")
+                st.text(source.content[:2_000])
+    if summary_error:
+        st.warning(summary_error)
+    if summary and (
+        len(result.assessment.confirmed_facts) > 10
+        or len(result.knowledge_sources) > 10
+        or any(len(source.content) > 800 for source in result.knowledge_sources[:10])
+    ):
+        st.caption(
+            "The summaries use at most 10 confirmed facts and 10 knowledge "
+            "passages, limited to 800 characters per passage. Review the details "
+            "for additional material."
+        )
     st.info(_REMINDER)
 
 
@@ -501,16 +485,19 @@ def render_operational_report(report: OperationalReport) -> None:
     pods = summary.get("pods", {})
     if "pods" in summary:
         st.subheader("Infrastructure Overview")
-        st.json(
+        overview_rows = [
+            {"Metric": "Total pods", "Count": pods.get("total", 0)},
+            *(
+                {"Metric": f"Pods - {phase}", "Count": count}
+                for phase, count in pods.get("by_phase", {}).items()
+            ),
+            {"Metric": "Not Ready", "Count": pods.get("not_ready", 0)},
             {
-                "Total pods": pods.get("total", 0),
-                "Pod phases": pods.get("by_phase", {}),
-                "Not Ready": pods.get("not_ready", 0),
-                "Pods with restart activity": pods.get(
-                    "with_restart_activity", 0
-                ),
-            }
-        )
+                "Metric": "Pods with restart activity",
+                "Count": pods.get("with_restart_activity", 0),
+            },
+        ]
+        st.table(overview_rows)
         st.subheader("Pod Status by Node")
         st.table(pods.get("by_node", []))
         if pods.get("issues"):
@@ -573,10 +560,18 @@ def render_operational_report(report: OperationalReport) -> None:
     if errors:
         st.subheader("Unavailable Data")
         for error in errors:
-            st.warning(
-                f"{error.get('source')}: {error.get('code')} — "
-                f"{error.get('message')}"
-            )
+            if error.get("source") == "list_nodes" and error.get("code") == "FORBIDDEN":
+                st.warning(
+                    "Node information is unavailable because Kubernetes denied "
+                    "the application's request to list cluster-scoped nodes. "
+                    "Ask a cluster administrator to review the ServiceAccount's "
+                    "read-only node permissions. Other collected data remains available."
+                )
+            else:
+                st.warning(
+                    f"{error.get('source')}: {error.get('code')} — "
+                    f"{error.get('message')}"
+                )
     st.caption(
         "Operational status is based on collected API evidence; it does not "
         "include CPU or memory utilization."
@@ -836,6 +831,89 @@ def _render_resource_clarification(
         end_request_trace(trace_token)
 
 
+def _render_intent_clarification(
+    runtime_factory: Callable[[], InvestigationRuntime],
+) -> None:
+    stored = st.session_state.get("assistant_response")
+    if not stored:
+        return
+    response = AssistantResponse.model_validate(stored)
+    if response.status != "unknown" or not response.clarification_question:
+        return
+
+    st.info(response.clarification_question)
+    round_number = st.session_state.get("clarification_round", 0)
+    with st.form(f"intent_clarification_{round_number}"):
+        clarification = st.text_area(
+            "Your clarification",
+            key=f"intent_clarification_response_{round_number}",
+            height=100,
+        )
+        submitted = st.form_submit_button("Submit Clarification", type="primary")
+
+    if not submitted:
+        return
+    if not clarification.strip():
+        st.error("Enter a clarification before submitting.")
+        return
+
+    original_request = st.session_state.get(
+        "clarification_original_request", response.description
+    )
+    previous_request = st.session_state.get(
+        "clarification_request", response.description
+    )
+    combined_request = (
+        f"{previous_request}\n\nClarification: {clarification.strip()}"
+    )
+    request_id, trace_token = begin_request_trace(
+        "intent_clarification",
+        combined_request,
+    )
+    st.session_state["last_request_trace_id"] = request_id
+    succeeded = False
+    try:
+        runtime = runtime_factory()
+        st.session_state["investigation_status"] = "routing"
+        result = run_assistant(
+            runtime.assistant_graph,
+            description=combined_request,
+        )
+        _trace_assistant_response(result)
+        _store_assistant_response(result)
+        st.session_state["clarification_original_request"] = original_request
+        st.session_state["clarification_request"] = combined_request
+        st.session_state["clarification_round"] = round_number + 1
+        st.session_state["investigation_status"] = (
+            "clarification_needed"
+            if result.status == "unknown"
+            else "awaiting_resource"
+            if result.status == "clarification"
+            else "completed"
+        )
+        succeeded = True
+    except Exception as error:
+        LOGGER.error(
+            "Intent clarification failed (type=%s, detail=%s)",
+            type(error).__name__,
+            sanitize_for_prompt(str(error), max_chars=800),
+        )
+        trace_event(
+            "application.request_failed",
+            level=40,
+            entrypoint="intent_clarification",
+            failure_type=type(error).__name__,
+            failure_detail=sanitize_for_prompt(str(error), max_chars=800),
+        )
+        st.session_state["investigation_status"] = "failed"
+        _display_error(error)
+    finally:
+        end_request_trace(trace_token)
+
+    if succeeded:
+        st.rerun()
+
+
 def main(
     *,
     runtime_factory: Callable[[], InvestigationRuntime] | None = None,
@@ -914,6 +992,9 @@ def main(
                                 "selected_resource",
                                 "latest_investigation",
                                 "latest_operational_report",
+                                "clarification_original_request",
+                                "clarification_request",
+                                "clarification_round",
                             ):
                                 st.session_state.pop(key, None)
                             preparation = None
@@ -943,6 +1024,18 @@ def main(
                             intent_classification=intent_classification,
                         )
                         _store_assistant_response(response)
+                    if response.status == "unknown":
+                        original_request = st.session_state.get(
+                            "clarification_original_request"
+                        )
+                        if original_request != response.description:
+                            st.session_state["clarification_original_request"] = (
+                                response.description
+                            )
+                            st.session_state["clarification_request"] = (
+                                response.description
+                            )
+                            st.session_state["clarification_round"] = 0
                     _trace_assistant_response(response)
                     if response.status == "clarification":
                         st.session_state["investigation_status"] = "awaiting_resource"
@@ -989,13 +1082,12 @@ def main(
                 end_request_trace(trace_token)
 
     _render_resource_clarification(runtime_factory or get_runtime)
+    _render_intent_clarification(runtime_factory or get_runtime)
 
     stored_assistant = st.session_state.get("assistant_response")
     if stored_assistant:
         try:
             response = AssistantResponse.model_validate(stored_assistant)
-            if response.status == "unknown" and response.clarification_question:
-                st.info(response.clarification_question)
             if response.operational_report:
                 render_operational_report(response.operational_report)
         except (TypeError, ValueError) as error:
@@ -1009,9 +1101,23 @@ def main(
     if stored_result:
         try:
             result = InvestigationResult.model_validate(stored_result)
+            assistant_value = st.session_state.get("assistant_response")
+            assistant_response = (
+                AssistantResponse.model_validate(assistant_value)
+                if assistant_value
+                else None
+            )
             render_report(
                 result,
                 st.session_state.get("latest_incident_type", "Unknown / Other"),
+                summary=(
+                    assistant_response.investigation_summary
+                    if assistant_response
+                    else None
+                ),
+                summary_error=(
+                    assistant_response.summary_error if assistant_response else None
+                ),
             )
         except (TypeError, ValueError) as error:
             LOGGER.error("Stored investigation result is invalid (type=%s)", type(error).__name__)

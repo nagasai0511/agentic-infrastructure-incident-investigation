@@ -3,12 +3,15 @@
 from __future__ import annotations
 
 from collections.abc import Callable
+import logging
+import time
 from typing import Literal
 
 from langgraph.graph import END, START, StateGraph
 
 from src.tools.kubernetes.operations import KubernetesOperationalTools
 
+from .bedrock import BedrockError, BedrockInvocationError
 from .graph import investigate
 from .intake import BedrockIncidentIntake
 from .intent import IntentClassifier
@@ -19,10 +22,14 @@ from .state import (
     IncidentPreparation,
     IntentClassification,
     InvestigationResult,
+    InvestigationSummary,
     Resource,
 )
+from .tracing import trace_event
 
 Investigator = Callable[..., InvestigationResult]
+Summarizer = Callable[[InvestigationResult], InvestigationSummary]
+LOGGER = logging.getLogger(__name__)
 
 
 def build_assistant_graph(
@@ -32,6 +39,7 @@ def build_assistant_graph(
     operational_tools: KubernetesOperationalTools,
     investigation_graph,
     investigator: Investigator = investigate,
+    summarizer: Summarizer | None = None,
 ):
     """Build one LangGraph routing operational and incident requests."""
     graph = StateGraph(AssistantState)
@@ -86,10 +94,27 @@ def build_assistant_graph(
     def resume_clarification(_state: AssistantState) -> dict:
         return {}
 
+    def summarize(state: AssistantState) -> dict:
+        if summarizer is None:
+            return {}
+        try:
+            return {"investigation_summary": summarizer(state["investigation_result"])}
+        except (BedrockError, ValueError) as error:
+            LOGGER.warning(
+                "Investigation summary unavailable (type=%s)", type(error).__name__
+            )
+            trace_event(
+                "investigation.summary_failed",
+                level=40,
+                failure_type=type(error).__name__,
+            )
+            return {"summary_error": "The investigation summary could not be generated."}
+
     graph.add_node("classify", classify)
     graph.add_node("operational", operational)
     graph.add_node("prepare_incident", prepare_incident)
     graph.add_node("investigate", run_investigation)
+    graph.add_node("summarize", summarize)
     graph.add_node("resume_clarification", resume_clarification)
     graph.add_conditional_edges(
         START,
@@ -142,7 +167,8 @@ def build_assistant_graph(
         after_preparation,
         {"investigate": "investigate", END: END},
     )
-    graph.add_edge("investigate", END)
+    graph.add_edge("investigate", "summarize")
+    graph.add_edge("summarize", END)
     graph.add_edge("resume_clarification", END)
     return graph.compile()
 
@@ -173,7 +199,27 @@ def run_assistant(
         )
     if selected_resource is not None:
         initial["selected_resource"] = selected_resource
-    result = graph.invoke(initial, config={"recursion_limit": 50})
+    for attempt in range(2):
+        try:
+            result = graph.invoke(initial, config={"recursion_limit": 50})
+            break
+        except BedrockInvocationError as exc:
+            if not exc.retryable or attempt == 1:
+                if exc.retryable:
+                    trace_event(
+                        "assistant.retry_exhausted",
+                        level=40,
+                        attempts=attempt + 1,
+                        failure_type=type(exc).__name__,
+                    )
+                raise
+            trace_event(
+                "assistant.retry_scheduled",
+                failure_type=type(exc).__name__,
+                retry_number=attempt + 1,
+                delay_seconds=5,
+            )
+            time.sleep(5)
     classification = result.get("intent_classification")
     if classification is None:
         raise ValueError("The assistant workflow did not classify the request.")
@@ -196,6 +242,8 @@ def run_assistant(
         operational_report=operational_report,
         incident_preparation=preparation_result,
         investigation_result=investigation_result,
+        investigation_summary=result.get("investigation_summary"),
+        summary_error=result.get("summary_error"),
         clarification_question=(
             classification.clarification_question if status == "unknown" else None
         ),
