@@ -13,6 +13,7 @@ if str(PROJECT_ROOT) not in sys.path:
 
 import streamlit as st
 from chromadb.errors import ChromaError
+from streamlit.delta_generator import DeltaGenerator
 
 from src.agent.application import (
     build_bedrock_assistant_graph,
@@ -218,15 +219,31 @@ def _fallback_diagnostic_steps(
     gaps = [item.casefold() for item in result.assessment.missing_information]
     steps: list[tuple[str, str, list[str]]] = []
     if resource.kind == "Pod":
-        steps.append(
-            (
-                "Inspect the pod's last termination reason, exit code, restart count, "
-                "and probe state.",
-                f"kubectl describe pod {resource.name} -n {resource.namespace}",
-                evidence_labels.get("get_pod_details", []),
-            )
+        pod_details = next(
+            (item for item in result.evidence if item.tool_name == "get_pod_details"),
+            None,
         )
-        if any("previous" in gap or "container logs" in gap for gap in gaps):
+        if pod_details is None or pod_details.status != "success":
+            steps.append(
+                (
+                    "Inspect the pod's termination reason, exit code, restart count, "
+                    "and probe configuration.",
+                    f"kubectl describe pod {resource.name} -n {resource.namespace}",
+                    evidence_labels.get("get_pod_details", []),
+                )
+            )
+        logs = next(
+            (
+                item
+                for item in result.evidence
+                if item.tool_name == "get_container_logs"
+            ),
+            None,
+        )
+        if (
+            any("previous" in gap or "container logs" in gap for gap in gaps)
+            and (logs is None or logs.status != "success")
+        ):
             steps.append(
                 (
                     "Read logs from the previous container termination.",
@@ -244,9 +261,7 @@ def _fallback_diagnostic_steps(
             ),
             None,
         )
-        if events is None or events.status != "success" or any(
-            "event" in gap for gap in gaps
-        ):
+        if events is None or events.status != "success":
             steps.append(
                 (
                     "Check recent events for this pod. If none are returned, verify "
@@ -280,11 +295,102 @@ def _fallback_diagnostic_steps(
     return steps
 
 
+def _render_investigation_sidebar(
+    result: InvestigationResult,
+    summary: InvestigationSummary | None,
+) -> None:
+    assessment = result.assessment
+    _render_items(
+        "Contradictions",
+        [item.description for item in assessment.contradictions],
+    )
+
+    st.subheader("Evidence Collected")
+    if not result.evidence:
+        st.caption("No Kubernetes evidence was collected.")
+    else:
+        counts = {
+            status: sum(item.status == status for item in result.evidence)
+            for status in ("success", "insufficient", "error")
+        }
+        st.caption(
+            f"{len(result.evidence)} evidence records: {counts['success']} successful, "
+            f"{counts['insufficient']} insufficient, {counts['error']} failed."
+        )
+        if summary and summary.evidence:
+            for finding in summary.evidence:
+                st.text(f"• {finding.statement}")
+                st.caption(_citation_labels(finding.evidence_refs, [], result))
+        else:
+            st.caption("No evidence summary is available; review the details below.")
+        with st.expander("Evidence details"):
+            for index, evidence in enumerate(result.evidence, start=1):
+                st.text(
+                    f"Evidence {index}: {evidence.tool_name} — "
+                    f"{evidence.resource.kind}/{evidence.resource.name} "
+                    f"({evidence.status})"
+                )
+                st.caption(
+                    f"Namespace: {evidence.resource.namespace} | "
+                    f"Source: {evidence.source} | "
+                    f"Collected: {evidence.collected_at.astimezone().strftime('%Y-%m-%d %H:%M:%S %Z')}"
+                )
+                st.json(evidence.evidence)
+                if evidence.error:
+                    error_messages = {
+                        "NOT_FOUND": "The requested Kubernetes resource was not found.",
+                        "AUTHENTICATION_FAILED": "Kubernetes authentication failed.",
+                        "FORBIDDEN": "The read-only identity is not authorized for this request.",
+                        "API_TIMEOUT": "The Kubernetes API request timed out.",
+                        "API_UNAVAILABLE": "The Kubernetes API is unavailable.",
+                    }
+                    safe_message = error_messages.get(
+                        evidence.error.code,
+                        "The evidence tool could not complete this read request.",
+                    )
+                    st.warning(f"{evidence.error.code}: {safe_message}")
+
+    st.subheader("Retrieved Troubleshooting Knowledge")
+    if not result.knowledge_sources:
+        st.caption("No relevant troubleshooting knowledge was retrieved.")
+    else:
+        if summary and summary.knowledge:
+            for finding in summary.knowledge:
+                st.text(f"• {finding.statement}")
+                st.caption(_citation_labels([], finding.knowledge_refs, result))
+        else:
+            st.caption("No knowledge summary is available; review the details below.")
+        with st.expander("Knowledge details"):
+            for index, source in enumerate(result.knowledge_sources, start=1):
+                st.text(f"Knowledge {index}: {source.title}")
+                st.caption(f"Source: {source.source} | Section: {source.section or 'Unavailable'}")
+                st.text(source.content[:2_000])
+
+
 def render_report(
     result: InvestigationResult,
     incident_type: str,
     summary: InvestigationSummary | None = None,
     summary_error: str | None = None,
+    *,
+    left_column: DeltaGenerator | None = None,
+    right_column: DeltaGenerator | None = None,
+) -> None:
+    if right_column is None:
+        left_column, right_column = st.columns([1, 4])
+    if left_column is not None:
+        with left_column:
+            _render_investigation_sidebar(result, summary)
+
+    with right_column:
+        _render_report_details(result, incident_type, summary, summary_error)
+
+
+def _render_report_details(
+    result: InvestigationResult,
+    incident_type: str,
+    summary: InvestigationSummary | None,
+    summary_error: str | None,
 ) -> None:
     st.header("Investigation Report")
     resource = result.affected_resource
@@ -359,71 +465,6 @@ def render_report(
     if result.execution.errors:
         missing.extend(result.execution.errors)
     _render_items("Missing Information", missing)
-    _render_items(
-        "Contradictions",
-        [item.description for item in assessment.contradictions],
-    )
-
-    st.subheader("Evidence Collected")
-    if not result.evidence:
-        st.caption("No Kubernetes evidence was collected.")
-    else:
-        counts = {
-            status: sum(item.status == status for item in result.evidence)
-            for status in ("success", "insufficient", "error")
-        }
-        st.caption(
-            f"{len(result.evidence)} evidence records: {counts['success']} successful, "
-            f"{counts['insufficient']} insufficient, {counts['error']} failed."
-        )
-        if summary and summary.evidence:
-            for finding in summary.evidence:
-                st.text(f"• {finding.statement}")
-                st.caption(_citation_labels(finding.evidence_refs, [], result))
-        else:
-            st.caption("No evidence summary is available; review the details below.")
-        with st.expander("Evidence details"):
-            for index, evidence in enumerate(result.evidence, start=1):
-                st.text(
-                    f"Evidence {index}: {evidence.tool_name} — "
-                    f"{evidence.resource.kind}/{evidence.resource.name} "
-                    f"({evidence.status})"
-                )
-                st.caption(
-                    f"Namespace: {evidence.resource.namespace} | "
-                    f"Source: {evidence.source} | "
-                    f"Collected: {evidence.collected_at.astimezone().strftime('%Y-%m-%d %H:%M:%S %Z')}"
-                )
-                st.json(evidence.evidence)
-                if evidence.error:
-                    error_messages = {
-                        "NOT_FOUND": "The requested Kubernetes resource was not found.",
-                        "AUTHENTICATION_FAILED": "Kubernetes authentication failed.",
-                        "FORBIDDEN": "The read-only identity is not authorized for this request.",
-                        "API_TIMEOUT": "The Kubernetes API request timed out.",
-                        "API_UNAVAILABLE": "The Kubernetes API is unavailable.",
-                    }
-                    safe_message = error_messages.get(
-                        evidence.error.code,
-                        "The evidence tool could not complete this read request.",
-                    )
-                    st.warning(f"{evidence.error.code}: {safe_message}")
-
-    st.subheader("Retrieved Troubleshooting Knowledge")
-    if not result.knowledge_sources:
-        st.caption("No relevant troubleshooting knowledge was retrieved.")
-    else:
-        if summary and summary.knowledge:
-            for finding in summary.knowledge:
-                st.text(f"• {finding.statement}")
-                st.caption(_citation_labels([], finding.knowledge_refs, result))
-        else:
-            st.caption("No knowledge summary is available; review the details below.")
-        with st.expander("Knowledge details"):
-            for index, source in enumerate(result.knowledge_sources, start=1):
-                st.text(f"Knowledge {index}: {source.title}")
-                st.caption(f"Source: {source.source} | Section: {source.section or 'Unavailable'}")
-                st.text(source.content[:2_000])
     if summary_error:
         st.warning(summary_error)
     if summary and (
@@ -544,6 +585,24 @@ def render_operational_report(report: OperationalReport) -> None:
         "Operational status is based on collected API evidence; it does not "
         "include CPU or memory utilization."
     )
+
+
+def _set_results_sidebar_collapsed(collapsed: bool) -> None:
+    st.session_state["results_sidebar_collapsed"] = collapsed
+
+
+def _render_results_columns() -> tuple[
+    DeltaGenerator | None, DeltaGenerator, DeltaGenerator
+]:
+    if "results_sidebar_collapsed" not in st.session_state:
+        st.session_state["results_sidebar_collapsed"] = False
+
+    if st.session_state["results_sidebar_collapsed"]:
+        control = st.empty()
+        return None, st.container(), control
+
+    left_column, right_column = st.columns([1, 4])
+    return left_column, right_column, left_column
 
 
 def _friendly_error(error: Exception) -> str:
@@ -886,6 +945,18 @@ def main(
     *,
     runtime_factory: Callable[[], InvestigationRuntime] | None = None,
 ) -> None:
+    st.set_page_config(layout="wide")
+    left_column, right_column, control = _render_results_columns()
+    with right_column:
+        _render_main_content(runtime_factory, left_column, right_column, control)
+
+
+def _render_main_content(
+    runtime_factory: Callable[[], InvestigationRuntime] | None,
+    left_column: DeltaGenerator | None,
+    right_column: DeltaGenerator,
+    control: DeltaGenerator,
+) -> None:
     st.title("Agentic Infrastructure Incident Investigator")
     st.write(
         "Ask for live infrastructure status or describe an incident to investigate."
@@ -1052,12 +1123,13 @@ def main(
     _render_resource_clarification(runtime_factory or get_runtime)
     _render_intent_clarification(runtime_factory or get_runtime)
 
+    assistant_response = None
+    operational_report = None
     stored_assistant = st.session_state.get("assistant_response")
     if stored_assistant:
         try:
-            response = AssistantResponse.model_validate(stored_assistant)
-            if response.operational_report:
-                render_operational_report(response.operational_report)
+            assistant_response = AssistantResponse.model_validate(stored_assistant)
+            operational_report = assistant_response.operational_report
         except (TypeError, ValueError) as error:
             LOGGER.error(
                 "Stored assistant response is invalid (type=%s)",
@@ -1065,16 +1137,34 @@ def main(
             )
             st.error("The saved assistant response could not be displayed. Submit again.")
 
+    result = None
     stored_result = st.session_state.get("latest_investigation")
     if stored_result:
         try:
             result = InvestigationResult.model_validate(stored_result)
-            assistant_value = st.session_state.get("assistant_response")
-            assistant_response = (
-                AssistantResponse.model_validate(assistant_value)
-                if assistant_value
-                else None
-            )
+        except (TypeError, ValueError) as error:
+            LOGGER.error("Stored investigation result is invalid (type=%s)", type(error).__name__)
+            st.error("The saved investigation result could not be displayed. Run the investigation again.")
+            result = None
+
+    request_id = st.session_state.get("last_request_trace_id")
+    if operational_report or result or request_id:
+        collapsed = left_column is None
+        control.button(
+            ">" if collapsed else "<",
+            key="expand_results_sidebar" if collapsed else "collapse_results_sidebar",
+            help=(
+                "Show investigation evidence and request details"
+                if collapsed
+                else "Hide investigation evidence and request details"
+            ),
+            on_click=_set_results_sidebar_collapsed,
+            args=(not collapsed,),
+        )
+        with right_column:
+            if operational_report:
+                render_operational_report(operational_report)
+        if result:
             render_report(
                 result,
                 st.session_state.get("latest_incident_type", "Unknown / Other"),
@@ -1086,14 +1176,12 @@ def main(
                 summary_error=(
                     assistant_response.summary_error if assistant_response else None
                 ),
+                left_column=left_column,
+                right_column=right_column,
             )
-        except (TypeError, ValueError) as error:
-            LOGGER.error("Stored investigation result is invalid (type=%s)", type(error).__name__)
-            st.error("The saved investigation result could not be displayed. Run the investigation again.")
-
-    request_id = st.session_state.get("last_request_trace_id")
-    if request_id:
-        st.caption(f"Request trace ID: `{request_id}`")
+        if request_id and left_column is not None:
+            with left_column:
+                st.caption(f"Request trace ID: `{request_id}`")
 
 
 if __name__ == "__main__":
