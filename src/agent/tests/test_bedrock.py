@@ -533,7 +533,7 @@ def parsed_kube_response(tool_name, evidence):
     ],
 )
 def test_analyst_omits_specific_unsupported_diagnostic_causes_after_retry(
-    statement, reason, error
+    statement, reason
 ):
     invalid_assessment = assessment_json(
         causes=[
