@@ -16,6 +16,14 @@ from .tools import ToolRegistry
 LOGGER = logging.getLogger(__name__)
 
 
+class _PlannerCallValidationError(InvalidBedrockResponseError):
+    """Planner validation failure with safe, structured diagnostics."""
+
+    def __init__(self, message: str, *, diagnostic: dict[str, Any]) -> None:
+        super().__init__(message)
+        self.diagnostic = diagnostic
+
+
 class PlannerResponse(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
@@ -47,6 +55,7 @@ class BedrockPlanner:
             "approved_namespace": self._registry.approved_namespace,
             "affected_resource": state["affected_resource"],
             "registered_tools": registered_tools,
+            "registered_tool_schemas": self._registry.registered_tool_schemas,
             "max_calls": self._max_calls,
             "iteration": state["iterations"],
             "previous_tool_calls": [
@@ -85,6 +94,7 @@ class BedrockPlanner:
                 iteration=state["iterations"] + 1,
                 failure_type=type(exc).__name__,
                 failure_detail=str(exc)[:300],
+                validation=getattr(exc, "diagnostic", {"code": "invalid_plan"}),
                 proposed_calls=self._raw_call_summaries(response.calls),
             )
             correction_prompt = (
@@ -146,6 +156,9 @@ class BedrockPlanner:
                             iteration=state["iterations"] + 1,
                             failure_type=type(final_error).__name__,
                             failure_detail=str(final_error)[:300],
+                            validation=getattr(
+                                final_error, "diagnostic", {"code": "invalid_plan"}
+                            ),
                             proposed_calls=self._raw_call_summaries(response.calls),
                         )
                         raise InvalidBedrockResponseError(
@@ -158,6 +171,9 @@ class BedrockPlanner:
                     iteration=state["iterations"] + 1,
                     failure_type=type(retry_error).__name__,
                     failure_detail=str(retry_error)[:300],
+                    validation=getattr(
+                        retry_error, "diagnostic", {"code": "invalid_plan"}
+                    ),
                     proposed_calls=self._raw_call_summaries(response.calls),
                 )
                 raise InvalidBedrockResponseError(
@@ -235,8 +251,9 @@ class BedrockPlanner:
         registered_tools: dict[str, tuple[str, ...]],
     ) -> list[ToolCall]:
         if len(response.calls) > self._max_calls:
-            raise InvalidBedrockResponseError(
-                "Bedrock planner exceeded the configured tool-call limit."
+            raise _PlannerCallValidationError(
+                "Bedrock planner exceeded the configured tool-call limit.",
+                diagnostic={"code": "call_limit_exceeded"},
             )
 
         calls = []
@@ -250,9 +267,20 @@ class BedrockPlanner:
         }
         for item in response.calls:
             if set(item) != {"tool_name", "arguments"}:
-                raise InvalidBedrockResponseError(
-                    "Bedrock planner returned an invalid tool-call shape."
+                raise _PlannerCallValidationError(
+                    "Bedrock planner returned an invalid tool-call shape.",
+                    diagnostic={
+                        "code": "invalid_tool_call_shape",
+                        "provided_fields": sorted(str(key) for key in item)[:20],
+                    },
                 )
+            tool_name = item.get("tool_name")
+            arguments = item.get("arguments")
+            argument_names = (
+                sorted(str(key) for key in arguments)[:20]
+                if isinstance(arguments, dict)
+                else []
+            )
             try:
                 call = ToolCall.model_validate(item, extra="forbid")
                 if call.tool_name not in registered_tools:
@@ -266,18 +294,74 @@ class BedrockPlanner:
                 if fingerprint in seen_calls:
                     raise ValueError("Tool call repeats an already completed request.")
             except (ValidationError, ValueError, KeyError) as exc:
-                if isinstance(exc, ValueError) and str(exc) == "Tool is not registered.":
+                diagnostic: dict[str, Any] = {
+                    "tool_name": tool_name if isinstance(tool_name, str) else "invalid",
+                    "provided_argument_names": argument_names,
+                }
+                if (
+                    isinstance(exc, ValueError)
+                    and str(exc) == "Tool is not registered."
+                ):
                     detail = "an unregistered tool"
+                    diagnostic["code"] = "unregistered_tool"
                 elif isinstance(exc, ValueError) and str(exc).startswith(
                     "Tool call repeats"
                 ):
                     detail = "a repeated completed tool call"
+                    diagnostic["code"] = "repeated_completed_call"
                 elif isinstance(exc, ValueError) and "approved namespace" in str(exc):
                     detail = "a call outside the approved namespace"
+                    diagnostic["code"] = "namespace_not_approved"
+                elif isinstance(exc, ValueError) and str(exc).startswith(
+                    "Invalid arguments for "
+                ):
+                    detail = "an invalid argument set"
+                    expected = registered_tools.get(str(tool_name), ())
+                    diagnostic.update(
+                        {
+                            "code": "argument_names_mismatch",
+                            "required_argument_names": list(expected),
+                            "missing_argument_names": sorted(
+                                set(expected) - set(argument_names)
+                            ),
+                            "unexpected_argument_names": sorted(
+                                set(argument_names) - set(expected)
+                            ),
+                        }
+                    )
+                elif (
+                    isinstance(exc, ValueError)
+                    and str(exc) == "Invalid container_name"
+                ):
+                    detail = "an invalid container_name"
+                    diagnostic["code"] = "invalid_container_name"
+                elif isinstance(exc, ValueError) and "tail_lines" in str(exc):
+                    detail = "an invalid tail_lines value"
+                    diagnostic["code"] = "invalid_tail_lines"
                 else:
                     detail = "an invalid tool call or argument"
-                raise InvalidBedrockResponseError(
-                    f"Bedrock planner requested {detail}."
+                    diagnostic["code"] = (
+                        "invalid_tool_schema" if isinstance(exc, ValidationError)
+                        else "invalid_argument_value"
+                    )
+                message = f"Bedrock planner requested {detail}."
+                if diagnostic["code"] == "argument_names_mismatch":
+                    missing = diagnostic["missing_argument_names"]
+                    unexpected = diagnostic["unexpected_argument_names"]
+                    message += (
+                        " Missing required argument names: "
+                        f"{', '.join(missing) or 'none'}."
+                        " Unexpected argument names: "
+                        f"{', '.join(unexpected) or 'none'}."
+                    )
+                elif diagnostic["code"] in {
+                    "invalid_container_name",
+                    "invalid_tail_lines",
+                }:
+                    message += f" Validation failed for {diagnostic['code']} target."
+                raise _PlannerCallValidationError(
+                    message,
+                    diagnostic=diagnostic,
                 ) from exc
             seen_calls.add(fingerprint)
             calls.append(call)

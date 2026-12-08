@@ -61,6 +61,29 @@ class ToolRegistry:
             for name in sorted(self._tools)
         }
 
+    @property
+    def registered_tool_schemas(self) -> dict[str, dict[str, Any]]:
+        """Return the exact JSON argument contract for each available tool."""
+        schemas: dict[str, dict[str, Any]] = {}
+        for name in sorted(self._tools):
+            properties: dict[str, dict[str, Any]] = {}
+            for argument in sorted(_ARGUMENTS[name]):
+                if argument == "tail_lines":
+                    properties[argument] = {
+                        "type": "integer",
+                        "minimum": 1,
+                        "maximum": self._max_log_lines,
+                    }
+                else:
+                    properties[argument] = {"type": "string"}
+            schemas[name] = {
+                "type": "object",
+                "properties": properties,
+                "required": sorted(_ARGUMENTS[name]),
+                "additionalProperties": False,
+            }
+        return schemas
+
     def validate_call(self, call: ToolCall) -> Resource:
         arguments = call.arguments
         if set(arguments) != _ARGUMENTS[call.tool_name]:
