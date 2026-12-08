@@ -280,6 +280,41 @@ def _fallback_diagnostic_steps(
     return steps
 
 
+def _visible_evidence_gaps(result: InvestigationResult) -> list[str]:
+    """Hide internal validation hints and summarize unavailable evidence."""
+    internal_messages = (
+        "Bedrock's diagnostic claim could not be validated",
+        "Bedrock recommendations did not cite",
+        "No supported probable cause identified",
+    )
+    gaps = []
+    unavailable_tools = {
+        item.tool_name for item in result.evidence if item.status != "success"
+    }
+    for item in result.assessment.missing_information:
+        if any(marker in item for marker in internal_messages):
+            continue
+        if "Verify the relevant pod or deployment condition" in item:
+            continue
+        if "event" in item.casefold() and "get_pod_events" in unavailable_tools:
+            continue
+        if item not in gaps:
+            gaps.append(item)
+    for item in result.evidence:
+        if item.status == "insufficient":
+            gap = f"{item.tool_name} returned insufficient evidence."
+        elif item.status == "error":
+            gap = f"{item.tool_name} could not collect evidence."
+        else:
+            continue
+        if gap not in gaps:
+            gaps.append(gap)
+    for error in result.execution.errors:
+        if error not in gaps:
+            gaps.append(error)
+    return gaps[:3]
+
+
 def render_report(
     result: InvestigationResult,
     incident_type: str,
@@ -355,10 +390,7 @@ def render_report(
             _citation_labels(finding.evidence_refs, finding.knowledge_refs, result)
         )
 
-    missing = list(assessment.missing_information)
-    if result.execution.errors:
-        missing.extend(result.execution.errors)
-    _render_items("Missing Information", missing)
+    _render_items("Missing Information", _visible_evidence_gaps(result))
     _render_items(
         "Contradictions",
         [item.description for item in assessment.contradictions],

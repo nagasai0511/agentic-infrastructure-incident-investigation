@@ -136,6 +136,46 @@ def _state_details(state: Any) -> dict[str, Any] | None:
     return None
 
 
+def _probe_details(probe: Any) -> dict[str, Any] | None:
+    """Return bounded, non-secret probe configuration useful for diagnosis."""
+    if probe is None:
+        return None
+
+    action = None
+    for attribute, action_name in (
+        ("http_get", "http_get"),
+        ("tcp_socket", "tcp_socket"),
+        ("grpc", "grpc"),
+        ("exec", "exec"),
+    ):
+        candidate = getattr(probe, attribute, None)
+        if candidate is not None:
+            action = {"type": action_name}
+            if action_name == "http_get":
+                action.update(
+                    {
+                        "path": _redact_text(
+                            getattr(candidate, "path", "") or ""
+                        )[:256],
+                        "port": getattr(candidate, "port", None),
+                        "scheme": getattr(candidate, "scheme", None),
+                    }
+                )
+            elif action_name in {"tcp_socket", "grpc"}:
+                action["port"] = getattr(candidate, "port", None)
+            # Deliberately omit exec commands, HTTP headers and action hosts.
+            break
+
+    return {
+        "action": action,
+        "initial_delay_seconds": getattr(probe, "initial_delay_seconds", None),
+        "timeout_seconds": getattr(probe, "timeout_seconds", None),
+        "period_seconds": getattr(probe, "period_seconds", None),
+        "success_threshold": getattr(probe, "success_threshold", None),
+        "failure_threshold": getattr(probe, "failure_threshold", None),
+    }
+
+
 def _api_error_details(exc: ApiException) -> tuple[str, str]:
     status = exc.status
     if status == 401:
@@ -305,6 +345,15 @@ class KubernetesTools:
                     "name": getattr(container, "name", None),
                     "container_type": kind,
                     "image": (getattr(container, "image", None) or "")[:512],
+                    "startup_probe": _probe_details(
+                        getattr(container, "startup_probe", None)
+                    ),
+                    "liveness_probe": _probe_details(
+                        getattr(container, "liveness_probe", None)
+                    ),
+                    "readiness_probe": _probe_details(
+                        getattr(container, "readiness_probe", None)
+                    ),
                     "ready": getattr(container_status, "ready", None),
                     "restart_count": getattr(container_status, "restart_count", 0),
                     "state": _state_details(getattr(container_status, "state", None)),

@@ -451,6 +451,37 @@ def test_planner_rejects_repeated_completed_tool_calls():
     assert "failed_plan" in model.messages[1][1].content
 
 
+def test_planner_drops_repeated_corrected_call_and_keeps_new_call():
+    repeated = {"tool_name": "get_pod_details", "arguments": POD}
+    additional = {"tool_name": "get_pod_events", "arguments": POD}
+    model = SequenceChatModel(
+        [
+            json.dumps({"calls": [repeated]}),
+            json.dumps({"calls": [repeated, additional]}),
+        ]
+    )
+    planner = BedrockPlanner(
+        BedrockLLM(model),
+        registry(
+            {
+                "get_pod_details": lambda **_: {},
+                "get_pod_events": lambda **_: {},
+            }
+        ),
+        max_calls=2,
+    )
+    completed = state(
+        tool_calls=[ToolCall(tool_name="get_pod_details", arguments=POD)]
+    )
+
+    calls = planner(completed)
+
+    assert len(calls) == 1
+    assert calls[0].tool_name == "get_pod_events"
+    assert calls[0].arguments == POD
+    assert len(model.messages) == 2
+
+
 def test_planner_corrects_invalid_call_once_before_rejecting():
     invalid = plan_json("delete_pod", POD)
     corrected = plan_json("get_pod_details", POD)
@@ -488,6 +519,114 @@ def parsed_kube_response(tool_name, evidence):
     return EvidenceResponse.model_validate(kube_response(tool_name, evidence))
 
 
+def test_analyst_returns_cause_specific_action_for_intentional_test_failure():
+    model = SequenceChatModel(
+        [
+            assessment_json(
+                causes=[
+                    {
+                        "statement": (
+                            "The test container is restarting because it fails "
+                            "intentionally."
+                        ),
+                        "evidence_refs": [
+                            {"evidence_index": 1, "json_pointer": "/current_logs"}
+                        ],
+                        "knowledge_refs": [],
+                    }
+                ],
+                recommendations=[
+                    {
+                        "action": "Review the container logs for further errors.",
+                        "evidence_refs": [
+                            {"evidence_index": 1, "json_pointer": "/current_logs"}
+                        ],
+                        "knowledge_refs": [],
+                    }
+                ],
+                confidence="medium",
+            )
+        ]
+    )
+    investigation_state = state(
+        evidence=[
+            parsed_kube_response(
+                "get_pod_details",
+                {
+                    "containers": [
+                        {
+                            "name": "test",
+                            "restart_count": 1,
+                            "last_termination_state": {
+                                "terminated": {"exit_code": 1}
+                            },
+                        }
+                    ]
+                },
+            ),
+            parsed_kube_response(
+                "get_container_logs",
+                {
+                    "container_name": "test",
+                    "current_logs": "Intentional test failure",
+                },
+            ),
+        ]
+    )
+
+    result = BedrockAnalyst(BedrockLLM(model))(investigation_state)
+
+    action = result.recommendations[0]
+    assert "Remove or disable the deliberate failure" in action.action
+    assert "rebuild and redeploy" in action.action
+    assert [ref.evidence_index for ref in action.evidence_refs] == [1, 0]
+    assert [ref.json_pointer for ref in action.evidence_refs] == [
+        "/current_logs",
+        "/containers/0/last_termination_state/terminated/exit_code",
+    ]
+
+
+def test_analyst_derives_explicit_cause_when_bedrock_returns_no_cause():
+    model = SequenceChatModel([assessment_json()])
+    investigation_state = state(
+        evidence=[
+            parsed_kube_response(
+                "get_pod_details",
+                {
+                    "containers": [
+                        {
+                            "name": "test",
+                            "restart_count": 65,
+                            "last_termination_state": {
+                                "terminated": {"exit_code": 1}
+                            },
+                        }
+                    ]
+                },
+            ),
+            parsed_kube_response(
+                "get_container_logs",
+                {
+                    "container_name": "test",
+                    "current_logs": "Intentional test failure",
+                },
+            ),
+        ]
+    )
+
+    result = BedrockAnalyst(BedrockLLM(model))(investigation_state)
+
+    assert len(model.messages) == 1
+    assert "intentional test failure" in result.probable_causes[0].statement.lower()
+    assert "65 times" in result.confirmed_facts[1].statement
+    assert "Remove or disable the deliberate failure" in result.recommendations[0].action
+    assert [ref.evidence_index for ref in result.probable_causes[0].evidence_refs] == [
+        1,
+        0,
+        0,
+    ]
+
+
 @pytest.mark.parametrize(
     ("statement", "reason"),
     [
@@ -502,7 +641,7 @@ def parsed_kube_response(tool_name, evidence):
     ],
 )
 def test_analyst_omits_specific_unsupported_diagnostic_causes_after_retry(
-    statement, reason, error
+    statement, reason
 ):
     invalid_assessment = assessment_json(
         causes=[

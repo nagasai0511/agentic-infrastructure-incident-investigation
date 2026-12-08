@@ -72,8 +72,12 @@ Evidence may include:
 - Restart counts
 - Container waiting reasons
 - Container termination reasons
+- Startup, liveness, and readiness probe action types and bounded settings
 - Image references
 - Node assignment
+
+Probe evidence omits exec command contents, HTTP headers, and action hosts.
+For HTTP probes, include only a bounded path, port, and scheme.
 
 ### get_container_logs
 

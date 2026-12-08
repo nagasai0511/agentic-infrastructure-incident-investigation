@@ -26,7 +26,11 @@ from src.agent.state import (
     ToolCall,
 )
 from src.agent.tools import ToolRegistry
-from src.ui.streamlit_app import InvestigationRuntime, run_investigation
+from src.ui.streamlit_app import (
+    InvestigationRuntime,
+    _visible_evidence_gaps,
+    run_investigation,
+)
 from src.tools.kubernetes.client import APPROVED_NAMESPACE
 from src.agent.intake import ResourceSelectionError
 
@@ -921,6 +925,25 @@ def test_report_shows_summary_failure_and_preserves_evidence_details():
     assert any(item.label == "Evidence details" for item in app.expander)
     assert any("Evidence 1: get_pod_details" in item.value for item in app.text)
     assert not app.exception
+
+
+def test_report_hides_internal_validation_gaps_from_user_facing_missing_info():
+    result = make_result()
+    result = result.model_copy(
+        update={
+            "assessment": result.assessment.model_copy(
+                update={
+                    "missing_information": [
+                        "Bedrock's diagnostic claim could not be validated after retry.",
+                        "Verify the relevant pod or deployment condition before assigning a cause.",
+                        "Previous container logs are not available.",
+                    ]
+                }
+            )
+        }
+    )
+
+    assert _visible_evidence_gaps(result) == ["Previous container logs are not available."]
 
 
 def test_backend_error_mapping_does_not_expose_exception_details():

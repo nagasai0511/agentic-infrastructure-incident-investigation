@@ -121,6 +121,9 @@ incident description. The tests provide complete mock usage examples.
 
 The planner returns `ToolCall` objects; the registry validates the tool name,
 namespace, arguments, and response against the Kubernetes evidence contract.
+Bedrock receives exact JSON argument schemas for registered tools, including
+required fields and configured log bounds. Planner rejection traces report
+validation categories and argument names without recording argument values.
 An invalid planner response receives one bounded correction attempt. Completed
 calls repeated in that corrected response are logged and ignored; remaining
 calls are revalidated by the registry before any tool can execute.
@@ -163,9 +166,10 @@ events include an invocation ID, operation name, response schema, elapsed time,
 payload and response SHA-256 fingerprints, and the AWS request ID when the
 client exposes it. Schema validation events include safe top-level field names
 and error types without logging response contents. Planner validation events
-include bounded tool names and
-resource identifiers plus an argument fingerprint, so a repeated completed
-call can be compared with its correction attempt.
+include bounded tool names and resource identifiers, argument names, and
+validation categories plus an argument fingerprint, so invalid fields and
+repeated completed calls can be compared with correction attempts without
+logging argument values.
 
 Prompts, model response bodies, container logs, and Kubernetes evidence bodies
 are not written to trace logs. Use the trace ID and fingerprints to correlate
