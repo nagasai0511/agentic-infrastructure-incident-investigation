@@ -11,6 +11,7 @@ from src.agent.assistant import build_assistant_graph
 from src.agent.graph import build_graph
 from src.agent.state import (
     Assessment,
+    Contradiction,
     EvidenceResponse,
     ExecutionDetails,
     Finding,
@@ -355,12 +356,17 @@ def test_streamlit_application_loads():
     app = AppTest.from_file(str(APP_PATH)).run()
 
     assert not app.exception
-    assert app.title[0].value == "Agentic Infrastructure Incident Investigator"
+    assert app.title[0].value == "Incident Investigation"
     assert [item.label for item in app.text_area] == [
         "Incident / Operations Description"
     ]
     assert not app.selectbox
-    assert [button.label for button in app.button] == ["Submit"]
+    assert [button.label for button in app.button] == ["Submit", "New Investigation"]
+    assert [button.label for button in app.sidebar.button] == ["New Investigation"]
+    assert "Agentic Infrastructure Incident Investigator" in app.sidebar.markdown[0].value
+    assert any(
+        "Kubernetes not checked yet" in item.value for item in app.markdown
+    )
 
 
 def test_streamlit_entry_point_imports_from_outside_repository(tmp_path):
@@ -502,7 +508,7 @@ def test_unknown_request_clarification_routes_to_pod_investigation():
     assert runtime.intake.prepare_calls == 1
     assert planner_calls[0][0] == combined
     assert "latest_investigation" in app.session_state
-    assert any(item.value == "Investigation Report" for item in app.header)
+    assert any("Investigation Report" in item.value for item in app.header)
     assert app.session_state["clarification_original_request"] == original
     assert not app.exception
 
@@ -816,57 +822,108 @@ def test_empty_evidence_and_knowledge_render_with_fallback_messages():
     captions = [item.value for item in app.caption]
     assert "No Kubernetes evidence was collected." in captions
     assert "No relevant troubleshooting knowledge was retrieved." in captions
-    _, report = app.get("column")
-    assert [item.value for item in report.subheader][:2] == [
-        "Recommendations",
-        "Diagnostic Steps",
-    ]
+    assert any("Recommendations" in item.value for item in app.subheader)
+    assert any(item.value == "**Diagnostic Steps**" for item in app.markdown)
     assert any(
-        "No evidence-supported recommendation" in item.value for item in report.caption
+        "No evidence-supported recommendation" in item.value for item in app.caption
     )
-    assert any("kubectl describe pod checkout" in item.value for item in report.code)
+    assert any("kubectl describe pod checkout" in item.value for item in app.code)
+    assert any("Missing Information" in item.value for item in app.subheader)
+    assert "No additional information available." in [item.value for item in app.caption]
+    assert not any("Contradictions" in item.value for item in app.subheader)
     assert not app.exception
 
 
-def test_results_sidebar_collapses_and_reopens_across_reruns():
+def test_sidebar_shows_trace_id_and_evidence_overview_beside_the_report():
+    evidence = [
+        EvidenceResponse(
+            tool_name=tool_name,
+            status=status,
+            resource=Resource(kind="Pod", namespace=APPROVED_NAMESPACE, name="checkout"),
+            evidence={},
+            source="kubernetes_api",
+            collected_at=NOW,
+            error=None,
+        )
+        for tool_name, status in (
+            ("get_pod_details", "success"),
+            ("get_container_logs", "success"),
+            ("get_pod_events", "insufficient"),
+        )
+    ]
     app = AppTest.from_file(str(APP_PATH))
-    app.session_state["latest_investigation"] = make_result().model_dump(mode="json")
+    app.session_state["latest_investigation"] = make_result(
+        evidence=evidence
+    ).model_dump(mode="json")
     app.session_state["latest_incident_type"] = "CrashLoopBackOff"
     app.session_state["last_request_trace_id"] = "request-123"
     app.run()
 
-    assert app.session_state["results_sidebar_collapsed"] is False
-    assert {item.label for item in app.button} == {"Submit", "<"}
-    left, right = app.get("column")
-    assert left.weight == pytest.approx(1 / 5)
-    assert right.weight == pytest.approx(4 / 5)
-    assert [item.value for item in left.subheader] == [
-        "Contradictions",
-        "Evidence Collected",
-        "Retrieved Troubleshooting Knowledge",
-    ]
-    assert any("request-123" in item.value for item in left.caption)
-    assert right.title[0].value == "Agentic Infrastructure Incident Investigator"
-    assert any(button.label == "Submit" for button in right.button)
-    assert any(item.value == "Investigation Report" for item in right.header)
-
-    app.button(key="collapse_results_sidebar").click().run()
-
-    assert app.session_state["results_sidebar_collapsed"] is True
-    assert {item.label for item in app.button} == {"Submit", ">"}
-    assert not any(item.value == "Contradictions" for item in app.subheader)
-    assert not any("request-123" in item.value for item in app.caption)
-    assert any(item.value == "Investigation Report" for item in app.header)
-
-    app.run()
-    assert app.session_state["results_sidebar_collapsed"] is True
-
-    app.button(key="expand_results_sidebar").click().run()
-
-    assert app.session_state["results_sidebar_collapsed"] is False
-    assert any(item.value == "Contradictions" for item in app.subheader)
-    assert any("request-123" in item.value for item in app.caption)
+    assert "Request trace ID: `request-123`" in [item.value for item in app.sidebar.caption]
+    assert [item.label for item in app.sidebar.expander] == ["Evidence Collected"]
+    sidebar_markdown = [item.value for item in app.sidebar.markdown]
+    assert any(
+        "evidence-ratio-partial" in item and "2 / 3 successful" in item
+        for item in sidebar_markdown
+    )
+    assert ":material/deployed_code: Pod Details" in sidebar_markdown
+    assert ":material/list_alt: Container Logs" in sidebar_markdown
+    assert ":material/event_note: Pod Events (insufficient)" in sidebar_markdown
     assert not app.exception
+
+
+def test_new_investigation_button_clears_the_previous_request():
+    app = AppTest.from_file(str(APP_PATH))
+    app.session_state["latest_investigation"] = make_result().model_dump(mode="json")
+    app.session_state["latest_incident_type"] = "CrashLoopBackOff"
+    app.session_state["last_request_trace_id"] = "request-123"
+    app.session_state["investigation_status"] = "completed"
+    app.session_state["incident_description_input"] = "The checkout pod is restarting."
+    app.session_state["recent_activity"] = [
+        {
+            "label": "CrashLoopBackOff",
+            "kind": "incident",
+            "completed_at": NOW.isoformat(),
+        }
+    ]
+    app.run()
+    assert any("Investigation Report" in item.value for item in app.header)
+
+    app.button(key="new_investigation").click().run()
+
+    assert not app.header
+    assert "latest_investigation" not in app.session_state
+    assert "last_request_trace_id" not in app.session_state
+    assert app.text_area[0].value == ""
+    assert not any("Request trace ID" in item.value for item in app.sidebar.caption)
+    assert len(app.session_state["recent_activity"]) == 1
+    assert "CrashLoopBackOff" in "\n".join(item.value for item in app.sidebar.markdown)
+    assert not app.exception
+
+
+def test_completed_investigation_records_session_activity_and_connection_state():
+    description = "The checkout pod is repeatedly restarting."
+    preparation = make_preparation(
+        description=description,
+        selected_resource=Resource(
+            kind="Pod", namespace=APPROVED_NAMESPACE, name="checkout-123"
+        ),
+    )
+    runtime, _ = make_runtime(preparation=preparation, intent="INCIDENT_INVESTIGATION")
+    app = main_app_for_runtime(runtime).run()
+    app.text_area[0].set_value(description)
+    app.button[0].click().run()
+
+    assert not app.exception
+    [entry] = app.session_state["recent_activity"]
+    assert entry["kind"] == "incident"
+    assert entry["label"] == preparation.classification.incident_type
+    assert app.session_state["kubernetes_status"] == "connected"
+    assert any("Connected to Kubernetes" in item.value for item in app.markdown)
+    assert any(
+        entry["label"] in item.value and "just now" in item.value
+        for item in app.sidebar.markdown
+    )
 
 
 def test_report_renders_findings_evidence_knowledge_and_citations():
@@ -895,17 +952,16 @@ def test_report_renders_findings_evidence_knowledge_and_citations():
 
     rendered = "\n".join(item.value for item in app.text)
     assert "The pod is in CrashLoopBackOff." in rendered
-    _, report = app.get("column")
-    assert report.subheader[0].value == "Recommendations"
-    assert "Diagnostic Steps" not in [item.value for item in report.subheader]
-    assert any("Review the pod status." in item.value for item in report.text)
+    assert any("Recommendations" in item.value for item in app.subheader)
+    assert not any(item.value == "**Diagnostic Steps**" for item in app.markdown)
+    assert any("Review the pod status." in item.value for item in app.text)
     assert any(
         item.value == "Evidence 1: get_pod_details (Pod/checkout) /phase; "
         "Knowledge 1: CrashLoop guide (knowledge_base/crashloop.md)"
-        for item in report.caption
+        for item in app.caption
     )
-    assert any(item.label == "Evidence details" for item in app.expander)
-    assert any(item.label == "Knowledge details" for item in app.expander)
+    assert any("Evidence Details (1)" in item.label for item in app.expander)
+    assert any("Knowledge References (1)" in item.label for item in app.expander)
     assert "Evidence 1: get_pod_details" in rendered
     assert "Knowledge 1: CrashLoop guide" in rendered
     assert any(
@@ -957,7 +1013,10 @@ def test_report_displays_synthesized_summaries_with_citations_and_details():
     assert "Review previous container logs." in rendered
     assert "Evidence 1: get_pod_details" in captions
     assert "Knowledge 1: CrashLoop guide" in captions
-    assert [item.label for item in app.expander] == ["Evidence details", "Knowledge details"]
+    assert [item.label for item in app.expander] == [
+        ":material/description: Evidence Details (1)",
+        ":material/menu_book: Knowledge References (1)",
+    ]
     assert not app.exception
 
 
@@ -981,9 +1040,176 @@ def test_report_shows_summary_failure_and_preserves_evidence_details():
     ).run()
 
     assert any("summary could not be generated" in item.value for item in app.warning)
-    assert any(item.label == "Evidence details" for item in app.expander)
+    assert any("Evidence Details (1)" in item.label for item in app.expander)
     assert any("Evidence 1: get_pod_details" in item.value for item in app.text)
     assert not app.exception
+
+
+def pod_evidence(restart_counts, name="checkout"):
+    return EvidenceResponse(
+        tool_name="get_pod_details",
+        status="success",
+        resource=Resource(kind="Pod", namespace=APPROVED_NAMESPACE, name=name),
+        evidence={
+            "phase": "Running",
+            "containers": [{"restart_count": count} for count in restart_counts],
+        },
+        source="kubernetes_api",
+        collected_at=NOW,
+        error=None,
+    )
+
+
+def summary_table(app):
+    return next(item.value for item in app.markdown if 'class="kv"' in item.value)
+
+
+def test_incident_summary_shows_resource_namespace_issue_and_total_restarts():
+    result = make_result(evidence=[pod_evidence([115, 2])])
+    app = AppTest.from_function(report_for_test, args=(result, None)).run()
+
+    table = summary_table(app)
+    assert "<th>Resource</th><td>Pod/checkout</td>" in table
+    assert f"<th>Namespace</th><td>{APPROVED_NAMESPACE}</td>" in table
+    assert "<th>Issue</th><td>CrashLoopBackOff</td>" in table
+    assert "<th>Restarts</th><td>117</td>" in table
+    assert not app.exception
+
+
+def test_incident_summary_does_not_invent_restarts_without_pod_evidence():
+    app = AppTest.from_function(report_for_test, args=(make_result(), None)).run()
+
+    assert "<th>Restarts</th><td>Unavailable</td>" in summary_table(app)
+
+
+def test_incident_summary_reports_deployment_replicas_from_evidence():
+    deployment = EvidenceResponse(
+        tool_name="get_deployment_details",
+        status="success",
+        resource=Resource(kind="Deployment", namespace=APPROVED_NAMESPACE, name="checkout"),
+        evidence={"desired_replicas": 3, "ready_replicas": 1},
+        source="kubernetes_api",
+        collected_at=NOW,
+        error=None,
+    )
+    result = make_result(evidence=[deployment]).model_copy(
+        update={
+            "affected_resource": Resource(
+                kind="Deployment", namespace=APPROVED_NAMESPACE, name="checkout"
+            )
+        }
+    )
+    app = AppTest.from_function(report_for_test, args=(result, None)).run()
+
+    table = summary_table(app)
+    assert "<th>Replicas</th><td>1/3 ready</td>" in table
+    assert "Restarts" not in table
+
+
+def test_incident_summary_escapes_resource_names_rendered_as_html():
+    hostile = "<img src=x onerror=alert(1)>"
+    result = make_result().model_copy(
+        update={
+            "affected_resource": Resource(
+                kind="Pod", namespace=APPROVED_NAMESPACE, name=hostile
+            )
+        }
+    )
+    app = AppTest.from_function(report_for_test, args=(result, None)).run()
+
+    table = summary_table(app)
+    assert hostile not in table
+    assert "&lt;img src=x onerror=alert(1)&gt;" in table
+    assert not app.exception
+
+
+@pytest.mark.parametrize("confidence", ["high", "medium", "low", "insufficient"])
+def test_completion_banner_shows_the_assessment_confidence(confidence):
+    result = make_result()
+    result = result.model_copy(
+        update={
+            "assessment": result.assessment.model_copy(update={"confidence": confidence})
+        }
+    )
+    app = AppTest.from_function(report_for_test, args=(result, None)).run()
+
+    assert any("Investigation Complete" in item.value for item in app.markdown)
+    assert any(
+        f'class="pill pill-{confidence}">{confidence.capitalize()}</span>' in item.value
+        for item in app.markdown
+    )
+
+
+def test_contradictions_card_is_only_shown_when_contradictions_exist():
+    result = make_result(evidence=[pod_evidence([1])])
+    contradicted = result.model_copy(
+        update={
+            "assessment": result.assessment.model_copy(
+                update={
+                    "contradictions": [
+                        Contradiction(
+                            description="Pod phase and events disagree.",
+                            evidence_refs=[{"evidence_index": 0, "json_pointer": "/phase"}],
+                        )
+                    ]
+                }
+            )
+        }
+    )
+
+    without = AppTest.from_function(report_for_test, args=(result, None)).run()
+    with_contradiction = AppTest.from_function(
+        report_for_test, args=(contradicted, None)
+    ).run()
+
+    assert not any("Contradictions" in item.value for item in without.subheader)
+    assert any("Contradictions" in item.value for item in with_contradiction.subheader)
+    assert any(
+        "Pod phase and events disagree." in item.value
+        for item in with_contradiction.text
+    )
+    assert not with_contradiction.exception
+
+
+def test_kubernetes_connection_state_is_derived_only_from_collected_evidence():
+    from src.agent.state import EvidenceError
+    from src.ui.streamlit_app import _kubernetes_connection_state
+
+    def item(status, code=None):
+        return EvidenceResponse(
+            tool_name="get_pod_details",
+            status=status,
+            resource=Resource(kind="Pod", namespace=APPROVED_NAMESPACE, name="checkout"),
+            evidence={},
+            source="kubernetes_api",
+            collected_at=NOW,
+            error=EvidenceError(code=code, message="failed") if code else None,
+        )
+
+    assert _kubernetes_connection_state([item("success")], "unknown") == "connected"
+    assert (
+        _kubernetes_connection_state([item("error", "API_UNAVAILABLE")], "connected")
+        == "unavailable"
+    )
+    assert (
+        _kubernetes_connection_state([item("error", "NOT_FOUND")], "unknown")
+        == "unknown"
+    )
+    assert _kubernetes_connection_state([], "connected") == "connected"
+
+
+def test_relative_time_uses_coarse_human_readable_units():
+    from datetime import timedelta
+
+    from src.ui.streamlit_app import _relative_time
+
+    now = datetime(2026, 1, 1, 12, 0, tzinfo=timezone.utc)
+
+    assert _relative_time(now - timedelta(seconds=20), now) == "just now"
+    assert _relative_time(now - timedelta(minutes=2), now) == "2 min ago"
+    assert _relative_time(now - timedelta(hours=3), now) == "3 h ago"
+    assert _relative_time(now - timedelta(days=2), now) == "2 d ago"
+    assert _relative_time(now + timedelta(minutes=5), now) == "just now"
 
 
 def test_report_hides_internal_validation_gaps_from_user_facing_missing_info():
@@ -1059,4 +1285,4 @@ def test_backend_exception_is_displayed_safely_in_the_ui(monkeypatch):
 def test_ui_does_not_offer_remediation_controls():
     app = AppTest.from_file(str(APP_PATH)).run()
 
-    assert [button.label for button in app.button] == ["Submit"]
+    assert [button.label for button in app.button] == ["Submit", "New Investigation"]
