@@ -197,6 +197,7 @@ class BedrockPlanner:
             )
 
         calls = []
+        repeated_calls: list[ToolCall] = []
         seen_calls = {
             json.dumps(
                 {"tool_name": call.tool_name, "arguments": call.arguments},
@@ -232,14 +233,8 @@ class BedrockPlanner:
                     separators=(",", ":"),
                 )
                 if fingerprint in seen_calls:
-                    if suppress_repeated_calls:
-                        trace_event(
-                            "planner.repeated_call_ignored",
-                            iteration=state["iterations"] + 1,
-                            call=self._call_summaries([call])[0],
-                        )
-                        continue
-                    raise ValueError("Tool call repeats an already completed request.")
+                    repeated_calls.append(call)
+                    continue
             except (ValidationError, ValueError, KeyError) as exc:
                 diagnostic: dict[str, Any] = {
                     "tool_name": tool_name if isinstance(tool_name, str) else "invalid",
@@ -251,11 +246,6 @@ class BedrockPlanner:
                 ):
                     detail = "an unregistered tool"
                     diagnostic["code"] = "unregistered_tool"
-                elif isinstance(exc, ValueError) and str(exc).startswith(
-                    "Tool call repeats"
-                ):
-                    detail = "a repeated completed tool call"
-                    diagnostic["code"] = "repeated_completed_call"
                 elif isinstance(exc, ValueError) and "approved namespace" in str(exc):
                     detail = "a call outside the approved namespace"
                     diagnostic["code"] = "namespace_not_approved"
@@ -312,6 +302,25 @@ class BedrockPlanner:
                 ) from exc
             seen_calls.add(fingerprint)
             calls.append(call)
+        # A plan made only of completed reads gets one correction attempt;
+        # completed reads mixed with new reads are skipped, not fatal.
+        if repeated_calls and not calls and not suppress_repeated_calls:
+            raise _PlannerCallValidationError(
+                "Bedrock planner requested a repeated completed tool call.",
+                diagnostic={
+                    "code": "repeated_completed_call",
+                    "tool_name": repeated_calls[0].tool_name,
+                    "provided_argument_names": sorted(
+                        str(key) for key in repeated_calls[0].arguments
+                    )[:20],
+                },
+            )
+        for call in repeated_calls:
+            trace_event(
+                "planner.repeated_call_ignored",
+                iteration=state["iterations"] + 1,
+                call=self._call_summaries([call])[0],
+            )
         return calls
 
 

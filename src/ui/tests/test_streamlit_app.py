@@ -816,6 +816,15 @@ def test_empty_evidence_and_knowledge_render_with_fallback_messages():
     captions = [item.value for item in app.caption]
     assert "No Kubernetes evidence was collected." in captions
     assert "No relevant troubleshooting knowledge was retrieved." in captions
+    _, report = app.get("column")
+    assert [item.value for item in report.subheader][:2] == [
+        "Recommendations",
+        "Diagnostic Steps",
+    ]
+    assert any(
+        "No evidence-supported recommendation" in item.value for item in report.caption
+    )
+    assert any("kubectl describe pod checkout" in item.value for item in report.code)
     assert not app.exception
 
 
@@ -878,6 +887,7 @@ def test_report_renders_findings_evidence_knowledge_and_citations():
         content="Inspect previous container logs for startup errors.",
     )
     result = make_result(evidence=[evidence], knowledge=[knowledge])
+    result.assessment.recommendations[0].knowledge_refs = [0]
     app = AppTest.from_file(str(APP_PATH))
     app.session_state["latest_investigation"] = result.model_dump(mode="json")
     app.session_state["latest_incident_type"] = "CrashLoopBackOff"
@@ -885,7 +895,15 @@ def test_report_renders_findings_evidence_knowledge_and_citations():
 
     rendered = "\n".join(item.value for item in app.text)
     assert "The pod is in CrashLoopBackOff." in rendered
-    assert "Review the pod status." in rendered
+    _, report = app.get("column")
+    assert report.subheader[0].value == "Recommendations"
+    assert "Diagnostic Steps" not in [item.value for item in report.subheader]
+    assert any("Review the pod status." in item.value for item in report.text)
+    assert any(
+        item.value == "Evidence 1: get_pod_details (Pod/checkout) /phase; "
+        "Knowledge 1: CrashLoop guide (knowledge_base/crashloop.md)"
+        for item in report.caption
+    )
     assert any(item.label == "Evidence details" for item in app.expander)
     assert any(item.label == "Knowledge details" for item in app.expander)
     assert "Evidence 1: get_pod_details" in rendered

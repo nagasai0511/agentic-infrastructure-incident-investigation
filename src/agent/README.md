@@ -129,8 +129,10 @@ Bedrock receives exact JSON argument schemas for registered tools, including
 required fields and configured log bounds. Planner rejection traces report
 validation categories and argument names without recording argument values.
 An invalid planner response receives one bounded correction attempt. Completed
-calls repeated in that corrected response are logged and ignored; remaining
-calls are revalidated by the registry before any tool can execute.
+calls proposed alongside new valid calls are logged and ignored without a
+correction attempt; a plan containing only completed calls is corrected once.
+Completed calls repeated in a corrected response are logged and ignored;
+remaining calls are revalidated by the registry before any tool can execute.
 The retriever returns `KnowledgeDocument` objects; this is a provisional
 agent-facing shape that must be agreed with the RAG owner. The analyst returns
 an `Assessment` with references into the current evidence and knowledge lists.
