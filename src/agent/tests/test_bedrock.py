@@ -451,6 +451,37 @@ def test_planner_rejects_repeated_completed_tool_calls():
     assert "failed_plan" in model.messages[1][1].content
 
 
+def test_planner_drops_repeated_corrected_call_and_keeps_new_call():
+    repeated = {"tool_name": "get_pod_details", "arguments": POD}
+    additional = {"tool_name": "get_pod_events", "arguments": POD}
+    model = SequenceChatModel(
+        [
+            json.dumps({"calls": [repeated]}),
+            json.dumps({"calls": [repeated, additional]}),
+        ]
+    )
+    planner = BedrockPlanner(
+        BedrockLLM(model),
+        registry(
+            {
+                "get_pod_details": lambda **_: {},
+                "get_pod_events": lambda **_: {},
+            }
+        ),
+        max_calls=2,
+    )
+    completed = state(
+        tool_calls=[ToolCall(tool_name="get_pod_details", arguments=POD)]
+    )
+
+    calls = planner(completed)
+
+    assert len(calls) == 1
+    assert calls[0].tool_name == "get_pod_events"
+    assert calls[0].arguments == POD
+    assert len(model.messages) == 2
+
+
 def test_planner_corrects_invalid_call_once_before_rejecting():
     invalid = plan_json("delete_pod", POD)
     corrected = plan_json("get_pod_details", POD)

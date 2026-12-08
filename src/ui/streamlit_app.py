@@ -194,41 +194,208 @@ def _render_items(title: str, items: list[str]) -> None:
         st.text(f"• {item}")
 
 
+def _evidence_label(result: InvestigationResult, tool_name: str) -> str | None:
+    for index, item in enumerate(result.evidence, start=1):
+        if item.tool_name == tool_name:
+            return f"Evidence {index}: {tool_name} ({item.status})"
+    return None
+
+
+def _knowledge_label(result: InvestigationResult, incident_type: str) -> str | None:
+    normalized_type = incident_type.casefold()
+    for index, source in enumerate(result.knowledge_sources, start=1):
+        issue_type = str(source.metadata.get("issue_type", "")).casefold()
+        if issue_type == normalized_type or normalized_type in source.title.casefold():
+            return f"Knowledge {index}: {source.title}"
+    return None
+
+
+def _fallback_next_steps(
+    incident_type: str,
+    result: InvestigationResult,
+) -> list[tuple[str, str]]:
+    """Show concise, read-only diagnostics when the model cannot cite a fix."""
+    def evidence_succeeded(tool_name: str) -> bool:
+        return any(
+            item.tool_name == tool_name and item.status == "success"
+            for item in result.evidence
+        )
+
+    def evidence_status(tool_name: str) -> str | None:
+        return next(
+            (item.status for item in result.evidence if item.tool_name == tool_name),
+            None,
+        )
+
+    details = _evidence_label(result, "get_pod_details")
+    logs = _evidence_label(result, "get_container_logs")
+    events = _evidence_label(result, "get_pod_events")
+    deployment = _evidence_label(result, "get_deployment_details")
+    guide = _knowledge_label(result, incident_type)
+
+    if incident_type == "CrashLoopBackOff":
+        actions = []
+        if not evidence_succeeded("get_pod_details"):
+            actions.append(
+                (
+                    "Collect the pod's termination reason, exit code, restart "
+                    "count, resource settings, and probe configuration.",
+                    details or "Kubernetes pod details were not successfully collected.",
+                )
+            )
+        if not evidence_succeeded("get_container_logs"):
+            actions.append(
+                (
+                    "Collect current and previous container logs for the failing "
+                    "container.",
+                    logs or "Container logs were not successfully collected.",
+                )
+            )
+        if not evidence_succeeded("get_pod_events"):
+            event_status = evidence_status("get_pod_events")
+            event_action = (
+                "Pod events were insufficient; verify event availability and "
+                "read-only event access in the namespace."
+                if event_status == "insufficient"
+                else "Collect recent pod events to check for restart, probe, or "
+                "dependency failures."
+            )
+            actions.append(
+                (
+                    event_action,
+                    events or "Pod events were not successfully collected.",
+                )
+            )
+        return actions
+
+    if incident_type == "ImagePullBackOff":
+        return [
+            (
+                "Compare the pod's image repository and tag with the image-pull "
+                "event reason; do not expose registry secret values.",
+                "; ".join(item for item in (details, events, guide) if item),
+            ),
+            (
+                "If events are unavailable, recheck event collection and read-only "
+                "event access before changing image or registry configuration.",
+                "; ".join(item for item in (events, guide) if item),
+            ),
+        ]
+
+    if incident_type == "OOMKilled":
+        return [
+            (
+                "Verify the last termination reason and exit code, then compare "
+                "memory usage with the container's configured limit.",
+                "; ".join(item for item in (details, logs, guide) if item),
+            ),
+            (
+                "Review previous-container logs for the workload active just before "
+                "termination; consider a resource change only if OOMKilled is confirmed.",
+                "; ".join(item for item in (logs, guide) if item),
+            ),
+        ]
+
+    if incident_type == "Pending Pod":
+        return [
+            (
+                "Check scheduling event reasons and compare the pod's resource "
+                "requests, selectors, and tolerations with available nodes.",
+                "; ".join(item for item in (details, events, guide) if item),
+            ),
+            (
+                "If events were insufficient, verify event-read access and retry the "
+                "read before changing scheduling settings.",
+                "; ".join(item for item in (events, guide) if item),
+            ),
+        ]
+
+    if incident_type == "Deployment Failure":
+        return [
+            (
+                "Compare desired, updated, ready, and available replicas with the "
+                "deployment conditions.",
+                "; ".join(item for item in (deployment, guide) if item),
+            ),
+            (
+                "Inspect related pod events and termination details; use the specific "
+                "failure reason to choose a corrective change.",
+                "; ".join(item for item in (details, events, guide) if item),
+            ),
+        ]
+
+    return [
+        (
+            "Review successful live evidence and repeat any insufficient read before "
+            "choosing a corrective change.",
+            "; ".join(item for item in (details, logs, events, deployment) if item),
+        )
+    ]
+
+
+def _visible_evidence_gaps(result: InvestigationResult) -> list[str]:
+    internal_messages = (
+        "Bedrock's diagnostic claim could not be validated",
+        "Bedrock recommendations did not cite",
+        "No supported probable cause identified",
+    )
+    gaps = []
+    unavailable_tools = {
+        item.tool_name for item in result.evidence if item.status != "success"
+    }
+    for item in result.assessment.missing_information:
+        if any(marker in item for marker in internal_messages):
+            continue
+        if "Verify the relevant pod or deployment condition" in item:
+            continue
+        if (
+            "event" in item.casefold()
+            and "get_pod_events" in unavailable_tools
+        ):
+            continue
+        if item not in gaps:
+            gaps.append(item)
+    for item in result.evidence:
+        if item.status == "insufficient":
+            gap = f"{item.tool_name} returned insufficient evidence."
+        elif item.status == "error":
+            gap = f"{item.tool_name} could not collect evidence."
+        else:
+            continue
+        if gap not in gaps:
+            gaps.append(gap)
+    for error in result.execution.errors:
+        if error not in gaps:
+            gaps.append(error)
+    return gaps[:3]
+
+
 def render_report(result: InvestigationResult, incident_type: str) -> None:
     st.header("Investigation Report")
-    st.subheader("Incident Summary")
     resource = result.affected_resource
-    summary = {
-        "Incident": result.incident_summary,
-        "Namespace": resource.namespace if resource else "Unavailable",
-        "Pod / resource name": resource.name if resource else "Unavailable",
-        "Resource kind": resource.kind if resource else "Unavailable",
-        "Incident type": incident_type,
-        "Investigation timestamp": result.execution.completed_at.astimezone().strftime(
-            "%Y-%m-%d %H:%M:%S %Z"
-        ),
-    }
-    st.json(summary)
+    st.markdown(
+        f"**Affected resource:** "
+        f"{resource.kind}/{resource.name} in {resource.namespace}"
+        if resource
+        else "**Affected resource:** unavailable"
+    )
+    st.caption(
+        f"Incident type: {incident_type} · Confidence: {result.assessment.confidence} · "
+        f"{result.execution.completed_at.astimezone().strftime('%Y-%m-%d %H:%M:%S %Z')}"
+    )
+    with st.expander("Incident description"):
+        st.write(result.incident_summary)
 
     assessment = result.assessment
-    st.subheader("Confirmed Facts")
-    if not assessment.confirmed_facts:
-        st.caption("No confirmed facts were reported.")
-    for finding in assessment.confirmed_facts:
-        st.text(f"• {finding.statement}")
-        st.caption(
-            _citation_labels(finding.evidence_refs, finding.knowledge_refs, result)
-        )
-
-    st.subheader("Probable Root Causes")
-    st.caption(f"Confidence: {assessment.confidence}")
-    if not assessment.probable_causes:
-        st.caption("No probable root cause was reported.")
-    for finding in assessment.probable_causes:
-        st.text(f"• {finding.statement}")
-        st.caption(
-            _citation_labels(finding.evidence_refs, finding.knowledge_refs, result)
-        )
+    if assessment.confirmed_facts or assessment.probable_causes:
+        st.subheader("Findings")
+        for finding in assessment.confirmed_facts + assessment.probable_causes:
+            st.text(f"• {finding.statement}")
+            st.caption(
+                _citation_labels(finding.evidence_refs, finding.knowledge_refs, result)
+            )
+    else:
+        st.info("No root cause is confirmed by the successful live evidence.")
 
     st.subheader("Evidence Collected")
     if not result.evidence:
@@ -268,27 +435,43 @@ def render_report(result: InvestigationResult, incident_type: str) -> None:
             st.caption(f"Source: {source.source} | Section: {source.section or 'Unavailable'}")
             st.text(source.content[:2_000])
 
-    missing = list(assessment.missing_information)
-    if result.execution.errors:
-        missing.extend(result.execution.errors)
-    _render_items("Missing Information", missing)
-    _render_items(
-        "Contradictions",
-        [item.description for item in assessment.contradictions],
-    )
+    gaps = _visible_evidence_gaps(result)
+    if gaps or assessment.contradictions:
+        with st.expander("Evidence gaps and contradictions"):
+            for item in gaps:
+                st.text(f"• {item}")
+            for item in assessment.contradictions:
+                st.text(f"• Contradiction: {item.description}")
 
-    st.subheader("Recommended Actions")
-    if not assessment.recommendations:
-        st.caption("No recommendations were reported.")
-    for recommendation in assessment.recommendations:
-        st.text(f"• {recommendation.action}")
-        st.caption(
-            _citation_labels(
-                recommendation.evidence_refs,
-                recommendation.knowledge_refs,
-                result,
+    if assessment.recommendations:
+        st.subheader("Recommended Actions")
+        for recommendation in assessment.recommendations:
+            st.text(f"• {recommendation.action}")
+            st.caption(
+                _citation_labels(
+                    recommendation.evidence_refs,
+                    recommendation.knowledge_refs,
+                    result,
+                )
             )
-        )
+    else:
+        st.subheader("Next Diagnostic Steps")
+        next_steps = _fallback_next_steps(incident_type, result)
+        if next_steps:
+            st.caption(
+                "These read-only evidence checks were not completed successfully "
+                "by the application."
+            )
+        else:
+            st.caption(
+                "The registered read-only checks completed. Bedrock did not return "
+                "a supported diagnosis or corrective action; review the evidence "
+                "collected above before deciding what to change."
+            )
+        for action, citations in next_steps:
+            st.text(f"• {action}")
+            if citations:
+                st.caption(citations)
     st.info(_REMINDER)
 
 

@@ -2,6 +2,7 @@
 
 from collections.abc import Callable
 import json
+import logging
 from typing import Any
 
 from pydantic import BaseModel, ConfigDict, JsonValue, ValidationError
@@ -10,6 +11,8 @@ from .bedrock import BedrockLLM, InvalidBedrockResponseError
 from .prompts import PLANNING_PROMPT
 from .state import InvestigationState, ToolCall
 from .tools import ToolRegistry
+
+LOGGER = logging.getLogger(__name__)
 
 
 class PlannerResponse(BaseModel):
@@ -91,10 +94,62 @@ class BedrockPlanner:
             try:
                 return self._validate_calls(response, state, registered_tools)
             except InvalidBedrockResponseError as retry_error:
+                if "repeated completed tool call" in str(retry_error):
+                    filtered_calls = self._drop_repeated_calls(
+                        response.calls,
+                        state,
+                    )
+                    dropped_count = len(response.calls) - len(filtered_calls)
+                    LOGGER.warning(
+                        "Dropped %d repeated planner call(s) after correction.",
+                        dropped_count,
+                    )
+                    try:
+                        return self._validate_calls(
+                            response.model_copy(update={"calls": filtered_calls}),
+                            state,
+                            registered_tools,
+                        )
+                    except InvalidBedrockResponseError as final_error:
+                        raise InvalidBedrockResponseError(
+                            "Bedrock planner returned an invalid tool call after one "
+                            f"correction attempt ({final_error})"
+                        ) from final_error
                 raise InvalidBedrockResponseError(
                     "Bedrock planner returned an invalid tool call after one "
                     f"correction attempt ({retry_error})"
                 ) from retry_error
+
+    @staticmethod
+    def _drop_repeated_calls(
+        planned_calls: list[dict[str, JsonValue]],
+        state: InvestigationState,
+    ) -> list[dict[str, JsonValue]]:
+        """Drop duplicate requests while leaving every other call for validation."""
+        seen_calls = {
+            json.dumps(
+                {"tool_name": call.tool_name, "arguments": call.arguments},
+                sort_keys=True,
+                separators=(",", ":"),
+            )
+            for call in state["tool_calls"]
+        }
+        filtered_calls = []
+        for item in planned_calls:
+            try:
+                call = ToolCall.model_validate(item, extra="forbid")
+            except ValidationError:
+                filtered_calls.append(item)
+                continue
+            fingerprint = json.dumps(
+                {"tool_name": call.tool_name, "arguments": call.arguments},
+                sort_keys=True,
+                separators=(",", ":"),
+            )
+            if fingerprint not in seen_calls:
+                filtered_calls.append(item)
+                seen_calls.add(fingerprint)
+        return filtered_calls
 
     def _validate_calls(
         self,

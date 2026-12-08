@@ -644,6 +644,78 @@ def test_report_renders_findings_evidence_knowledge_and_citations():
     assert not app.exception
 
 
+def test_report_shows_grounded_diagnostic_steps_when_no_fix_is_supported():
+    from src.ui.streamlit_app import _fallback_next_steps
+
+    details = EvidenceResponse(
+        tool_name="get_pod_details",
+        status="success",
+        resource=Resource(kind="Pod", namespace=APPROVED_NAMESPACE, name="checkout"),
+        evidence={"phase": "Running", "restart_count": 8},
+        source="kubernetes_api",
+        collected_at=NOW,
+        error=None,
+    )
+    logs = EvidenceResponse(
+        tool_name="get_container_logs",
+        status="success",
+        resource=Resource(kind="Pod", namespace=APPROVED_NAMESPACE, name="checkout"),
+        evidence={"previous_logs": ""},
+        source="kubernetes_api",
+        collected_at=NOW,
+        error=None,
+    )
+    events = EvidenceResponse(
+        tool_name="get_pod_events",
+        status="insufficient",
+        resource=Resource(kind="Pod", namespace=APPROVED_NAMESPACE, name="checkout"),
+        evidence={},
+        source="kubernetes_api",
+        collected_at=NOW,
+        error=None,
+    )
+    guide = KnowledgeDocument(
+        title="CrashLoopBackOff Troubleshooting Guide",
+        section="Investigation steps",
+        source="knowledge_base/01_CrashLoopBackOff",
+        metadata={"issue_type": "CrashLoopBackOff"},
+        content="Inspect previous logs and recent events.",
+    )
+    result = make_result(evidence=[details, logs, events], knowledge=[guide])
+    result = result.model_copy(
+        update={
+            "assessment": result.assessment.model_copy(
+                update={
+                    "confirmed_facts": [],
+                    "probable_causes": [],
+                    "recommendations": [],
+                    "confidence": "insufficient",
+                    "missing_information": [
+                        "Bedrock's diagnostic claim could not be validated after retry.",
+                        "get_pod_events returned insufficient for this pod.",
+                    ],
+                }
+            )
+        }
+    )
+
+    steps = _fallback_next_steps("CrashLoopBackOff", result)
+    app = AppTest.from_file(str(APP_PATH))
+    app.session_state["latest_investigation"] = result.model_dump(mode="json")
+    app.session_state["latest_incident_type"] = "CrashLoopBackOff"
+    app.run()
+
+    rendered = "\n".join(item.value for item in app.text)
+    assert len(steps) == 1
+    assert "last termination reason" not in rendered
+    assert "Pod events were insufficient" in rendered
+    assert "No root cause is confirmed" in "\n".join(
+        item.value for item in app.info
+    ) + rendered
+    assert "Bedrock's diagnostic claim" not in rendered
+    assert not app.exception
+
+
 def test_backend_error_mapping_does_not_expose_exception_details():
     from src.agent.bedrock import BedrockInvocationError
     from src.ui.streamlit_app import _friendly_error

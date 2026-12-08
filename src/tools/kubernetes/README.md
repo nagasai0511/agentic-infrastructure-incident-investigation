@@ -44,7 +44,8 @@ only these model-selectable tools:
 
 - `get_pod_details(namespace, pod_name)`: phase, conditions, pod IP, node,
   containers, readiness, restart counts, current/last states, resource
-  requests/limits, and pod start time.
+  requests/limits, startup/liveness/readiness probe settings, and pod start
+  time. Probe evidence omits exec commands, HTTP headers, and action hosts.
 - `get_container_logs(namespace, pod_name, container_name, tail_lines)`: current
   logs and, after a restart, previous logs where available. Common credential
   patterns are redacted; returned logs are bounded by line and byte limits.
@@ -71,6 +72,9 @@ Every tool independently validates the namespace and resource names before an
 API request. Only the `online-boutique` namespace is allowed. The registered
 evidence tools use only Kubernetes reads (`get`/`list`/`pods/log`); they expose
 no resource mutation, Secret, exec, or arbitrary-command operation.
+For example, `get_pod_details` gathers the supported pod fields an engineer
+would inspect with `kubectl describe pod`; the application does not launch a
+shell command or run `kubectl`.
 
 Example composition:
 
