@@ -482,6 +482,53 @@ def test_planner_drops_repeated_corrected_call_and_keeps_new_call():
     assert len(model.messages) == 2
 
 
+@pytest.mark.parametrize("repeat_first", [False, True])
+def test_planner_keeps_new_calls_when_plan_also_repeats_completed_call(
+    caplog, repeat_first
+):
+    repeated = {"tool_name": "get_pod_details", "arguments": POD}
+    logs = {
+        "tool_name": "get_container_logs",
+        "arguments": {**POD, "container_name": "app", "tail_lines": 100},
+    }
+    logs_without_tail = {
+        "tool_name": "get_container_logs",
+        "arguments": {**POD, "container_name": "app"},
+    }
+    proposed_calls = [repeated, logs] if repeat_first else [logs, repeated]
+    model = SequenceChatModel(
+        [
+            json.dumps({"calls": proposed_calls}),
+            json.dumps({"calls": [logs_without_tail]}),
+        ]
+    )
+    planner = BedrockPlanner(
+        BedrockLLM(model),
+        registry(
+            {
+                "get_pod_details": lambda **_: {},
+                "get_container_logs": lambda **_: {},
+            }
+        ),
+        max_calls=2,
+    )
+    completed = state(
+        iterations=1,
+        tool_calls=[ToolCall(tool_name="get_pod_details", arguments=POD)],
+    )
+
+    calls = planner(completed)
+
+    assert [(call.tool_name, call.arguments) for call in calls] == [
+        ("get_container_logs", logs["arguments"])
+    ]
+    assert len(model.messages) == 1
+    events = [json.loads(record.getMessage()) for record in caplog.records]
+    ignored = [e for e in events if e["event"] == "planner.repeated_call_ignored"]
+    assert [event["call"]["tool_name"] for event in ignored] == ["get_pod_details"]
+    assert not [e for e in events if e["event"] == "planner.plan_rejected"]
+
+
 def test_planner_corrects_invalid_call_once_before_rejecting():
     invalid = plan_json("delete_pod", POD)
     corrected = plan_json("get_pod_details", POD)
