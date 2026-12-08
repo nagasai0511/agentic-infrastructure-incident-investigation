@@ -94,6 +94,41 @@ insufficient-evidence assessment or the resulting safe error.
 The LangGraph backend does not currently expose per-stage progress events, so
 the UI reports the overall running state rather than inventing stage updates.
 
+### Dashboard layout
+
+The UI is a dark dashboard. `.streamlit/config.toml` sets the dark theme, and
+[src/ui/theme.py](src/ui/theme.py) holds the static CSS and SVG artwork injected
+with `st.markdown(..., unsafe_allow_html=True)`; no new framework is used. The
+theme module contains trusted constants only, and every cluster-, user- or
+model-derived value placed in raw HTML goes through `html.escape`.
+
+- **Sidebar:** the *New Investigation* button clears the current request;
+  *Recent Activity* lists the last five completed requests (type and relative
+  time); *Evidence Collected* shows the successful/total evidence count and the
+  tools that ran, followed by *Resource Info* when a live-verified affected
+  resource is available. Resource Info is not an evidence record and is not
+  included in the evidence count. Recent Activity is kept only in the current
+  browser session, records metadata only, and is not persisted. The request
+  trace ID remains at the bottom for troubleshooting, although it is not shown
+  in the reference screenshot. The sidebar collapses with Streamlit's native
+  control.
+- **Connection indicator:** "Connected to Kubernetes" is shown only after live
+  evidence was actually collected successfully. After a Kubernetes access
+  failure it shows "Kubernetes unavailable", and "Kubernetes not checked yet"
+  before any request, so it never asserts connectivity that was not observed.
+- **Report:** an *Investigation Complete* banner with the assessment confidence,
+  then cards for the incident summary (resource, namespace, issue, and restarts
+  or replicas taken from collected evidence, otherwise "Unavailable"), root
+  cause, confirmed facts, recommendations and missing information. A
+  contradictions card appears only when contradictions were found. Evidence
+  Details and Knowledge References are collapsed expanders; citations for
+  report statements are listed in the relevant expander rather than beside
+  report-card bullets. Evidence counts are dynamic (the reference screenshot's
+  sample shows four records; a typical live pod investigation may collect
+  three). The connection state is based on collected evidence, and the
+  contradictions card is conditional, so those areas may differ from the
+  sample screenshot. Streamlit controls the expander chevron placement.
+
 Run the UI and backend tests without live AWS or Kubernetes calls:
 
 ```bash
