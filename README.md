@@ -105,9 +105,13 @@ model-derived value placed in raw HTML goes through `html.escape`.
 - **Sidebar:** the *New Investigation* button clears the current request;
   *Recent Activity* lists the last five completed requests (type and relative
   time); *Evidence Collected* shows the successful/total evidence count and the
-  tools that ran; the request trace ID is shown at the bottom. Recent Activity
-  is kept only in the current browser session, records metadata only, and is
-  not persisted. The sidebar collapses with Streamlit's native control.
+  tools that ran, followed by *Resource Info* when a live-verified affected
+  resource is available. Resource Info is not an evidence record and is not
+  included in the evidence count. Recent Activity is kept only in the current
+  browser session, records metadata only, and is not persisted. The request
+  trace ID remains at the bottom for troubleshooting, although it is not shown
+  in the reference screenshot. The sidebar collapses with Streamlit's native
+  control.
 - **Connection indicator:** "Connected to Kubernetes" is shown only after live
   evidence was actually collected successfully. After a Kubernetes access
   failure it shows "Kubernetes unavailable", and "Kubernetes not checked yet"
@@ -117,8 +121,13 @@ model-derived value placed in raw HTML goes through `html.escape`.
   or replicas taken from collected evidence, otherwise "Unavailable"), root
   cause, confirmed facts, recommendations and missing information. A
   contradictions card appears only when contradictions were found. Evidence
-  Details and Knowledge References are collapsed expanders. Citations remain
-  under each statement.
+  Details and Knowledge References are collapsed expanders; citations for
+  report statements are listed in the relevant expander rather than beside
+  report-card bullets. Evidence counts are dynamic (the reference screenshot's
+  sample shows four records; a typical live pod investigation may collect
+  three). The connection state is based on collected evidence, and the
+  contradictions card is conditional, so those areas may differ from the
+  sample screenshot. Streamlit controls the expander chevron placement.
 
 Run the UI and backend tests without live AWS or Kubernetes calls:
 

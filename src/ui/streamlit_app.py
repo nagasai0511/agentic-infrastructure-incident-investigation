@@ -7,7 +7,7 @@ from dataclasses import dataclass
 from datetime import datetime, timezone
 from html import escape
 from pathlib import Path
-from typing import Callable
+from typing import Callable, Literal
 
 PROJECT_ROOT = Path(__file__).resolve().parents[2]
 if str(PROJECT_ROOT) not in sys.path:
@@ -37,6 +37,7 @@ from src.agent.intake import BedrockIncidentIntake, ResourceSelectionError
 from src.agent.state import (
     AssistantResponse,
     EvidenceResponse,
+    EvidenceReference,
     Finding,
     IntentClassification,
     IncidentPreparation,
@@ -64,6 +65,7 @@ from src.ui.theme import (
     CONNECTION_ICON_HTML,
     DASHBOARD_CSS,
     HEADER_ICON_HTML,
+    SIDEBAR_CLOCK_ICON_HTML,
     SIDEBAR_BRAND_HTML,
 )
 
@@ -85,11 +87,12 @@ _REQUEST_STATE_KEYS = (
     "clarification_round",
 )
 _MAX_RECENT_ACTIVITY = 5
+_NO_REFERENCES = "No references supplied."
 _EVIDENCE_LABELS = {
     "get_pod_details": ("Pod Details", "deployed_code"),
     "get_container_logs": ("Container Logs", "list_alt"),
-    "get_pod_events": ("Pod Events", "event_note"),
-    "get_deployment_details": ("Deployment Details", "description"),
+    "get_pod_events": ("Pod Events", "stars"),
+    "get_deployment_details": ("Deployment Details", "rocket_launch"),
 }
 _CONNECTION_STATES = {
     "connected": "Connected to Kubernetes",
@@ -227,7 +230,7 @@ def _citation_labels(
         if 0 <= index < len(result.knowledge_sources):
             source = result.knowledge_sources[index]
             labels.append(f"Knowledge {index + 1}: {source.title} ({source.source})")
-    return "; ".join(labels) if labels else "No references supplied."
+    return "; ".join(labels) if labels else _NO_REFERENCES
 
 
 def _render_bullets(items: list[str], empty_message: str) -> None:
@@ -244,16 +247,54 @@ def _card_title(icon: str, color: str, title: str) -> None:
 
 def _render_findings(
     findings: list[Finding],
-    result: InvestigationResult,
     empty_message: str,
 ) -> None:
     if not findings:
         st.caption(empty_message)
     for finding in findings:
         st.text(f"• {finding.statement}")
-        st.caption(
-            _citation_labels(finding.evidence_refs, finding.knowledge_refs, result)
+
+
+def _report_statements(
+    result: InvestigationResult,
+) -> list[tuple[str, str, list[EvidenceReference], list[int]]]:
+    statements = [
+        ("Root Cause", item.statement, item.evidence_refs, item.knowledge_refs)
+        for item in result.assessment.probable_causes
+    ]
+    statements.extend(
+        ("Confirmed Fact", item.statement, item.evidence_refs, item.knowledge_refs)
+        for item in result.assessment.confirmed_facts
+    )
+    statements.extend(
+        ("Recommendation", item.action, item.evidence_refs, item.knowledge_refs)
+        for item in result.assessment.recommendations
+    )
+    statements.extend(
+        ("Contradiction", item.description, item.evidence_refs, [])
+        for item in result.assessment.contradictions
+    )
+    return statements
+
+
+def _render_statement_sources(
+    result: InvestigationResult,
+    source_kind: Literal["evidence", "knowledge"],
+) -> None:
+    statements: list[tuple[str, str, str]] = []
+    for label, statement, evidence_refs, knowledge_refs in _report_statements(result):
+        citations = (
+            _citation_labels(evidence_refs, [], result)
+            if source_kind == "evidence"
+            else _citation_labels([], knowledge_refs, result)
         )
+        if citations != _NO_REFERENCES:
+            statements.append((label, statement, citations))
+    if statements:
+        st.markdown("**Sources cited by the report**")
+        for label, statement, citations in statements:
+            st.text(f"{label}: {statement}")
+            st.caption(citations)
 
 
 def _fallback_diagnostic_steps(
@@ -380,10 +421,13 @@ def _render_evidence_details(
             f"{len(result.evidence)} evidence records: {counts['success']} successful, "
             f"{counts['insufficient']} insufficient, {counts['error']} failed."
         )
+        _render_statement_sources(result, "evidence")
         if summary and summary.evidence:
             for finding in summary.evidence:
-                st.text(f"• {finding.statement}")
-                st.caption(_citation_labels(finding.evidence_refs, [], result))
+                st.text(f"Evidence Summary: {finding.statement}")
+                citations = _citation_labels(finding.evidence_refs, [], result)
+                if citations != _NO_REFERENCES:
+                    st.caption(citations)
         else:
             st.caption("No evidence summary is available; review the details below.")
         for index, evidence in enumerate(result.evidence, start=1):
@@ -409,10 +453,13 @@ def _render_knowledge_details(
     if not result.knowledge_sources:
         st.caption("No relevant troubleshooting knowledge was retrieved.")
         return
+    _render_statement_sources(result, "knowledge")
     if summary and summary.knowledge:
         for finding in summary.knowledge:
-            st.text(f"• {finding.statement}")
-            st.caption(_citation_labels([], finding.knowledge_refs, result))
+            st.text(f"Knowledge Summary: {finding.statement}")
+            citations = _citation_labels([], finding.knowledge_refs, result)
+            if citations != _NO_REFERENCES:
+                st.caption(citations)
     else:
         st.caption("No knowledge summary is available; review the details below.")
     for index, source in enumerate(result.knowledge_sources, start=1):
@@ -545,13 +592,6 @@ def _render_recommendations(result: InvestigationResult) -> None:
     if recommendations:
         for recommendation in recommendations:
             st.text(f"• {recommendation.action}")
-            st.caption(
-                _citation_labels(
-                    recommendation.evidence_refs,
-                    recommendation.knowledge_refs,
-                    result,
-                )
-            )
         return
     st.caption(
         "No evidence-supported recommendation was returned. Review the "
@@ -587,7 +627,6 @@ def render_report(
             _card_title("compare_arrows", "orange", "Contradictions")
             for contradiction in assessment.contradictions:
                 st.text(f"• {contradiction.description}")
-                st.caption(_citation_labels(contradiction.evidence_refs, [], result))
 
     summary_column, cause_column = st.columns(2)
     with summary_column:
@@ -601,7 +640,6 @@ def render_report(
             _card_title("lightbulb", "orange", "Root Cause")
             _render_findings(
                 assessment.probable_causes,
-                result,
                 "No probable root cause was reported.",
             )
 
@@ -611,7 +649,6 @@ def render_report(
             _card_title("check_circle", "green", "Confirmed Facts")
             _render_findings(
                 assessment.confirmed_facts,
-                result,
                 "No successful live evidence supported a confirmed fact after "
                 "validation; the incident description alone is not proof.",
             )
@@ -830,7 +867,8 @@ def _render_connection_status() -> None:
 
 def _render_recent_activity() -> None:
     st.markdown(
-        '<div class="sidebar-heading">Recent Activity</div>',
+        '<div class="sidebar-heading">'
+        f"{SIDEBAR_CLOCK_ICON_HTML}Recent Activity</div>",
         unsafe_allow_html=True,
     )
     entries = st.session_state.get("recent_activity", [])
@@ -862,33 +900,39 @@ def _evidence_label(tool_name: str) -> tuple[str, str]:
     return words.title().strip() or "Evidence", "description"
 
 
-def _render_evidence_overview(evidence: list[EvidenceResponse]) -> None:
+def _render_evidence_overview(
+    evidence: list[EvidenceResponse],
+    resource: Resource | None,
+) -> None:
     with st.expander("Evidence Collected", expanded=True):
         if not evidence:
             st.caption("No evidence collected yet.")
-            return
-        successful = sum(item.status == "success" for item in evidence)
-        tone = (
-            "all"
-            if successful == len(evidence)
-            else "none"
-            if successful == 0
-            else "partial"
-        )
-        st.markdown(
-            f'<div class="evidence-ratio evidence-ratio-{tone}">'
-            f"{successful} / {len(evidence)} successful</div>",
-            unsafe_allow_html=True,
-        )
-        for item in evidence:
-            label, icon = _evidence_label(item.tool_name)
-            suffix = "" if item.status == "success" else f" ({item.status})"
-            st.markdown(f":material/{icon}: {label}{suffix}")
+        else:
+            successful = sum(item.status == "success" for item in evidence)
+            tone = (
+                "all"
+                if successful == len(evidence)
+                else "none"
+                if successful == 0
+                else "partial"
+            )
+            st.markdown(
+                f'<div class="evidence-ratio evidence-ratio-{tone}">'
+                f"{successful} / {len(evidence)} successful</div>",
+                unsafe_allow_html=True,
+            )
+            for item in evidence:
+                label, icon = _evidence_label(item.tool_name)
+                suffix = "" if item.status == "success" else f" ({item.status})"
+                st.markdown(f":material/{icon}: {label}{suffix}")
+        if resource:
+            st.markdown(":material/description: Resource Info")
 
 
 def render_sidebar(
     evidence: list[EvidenceResponse],
     request_id: str | None,
+    resource: Resource | None = None,
 ) -> None:
     with st.sidebar:
         st.markdown(SIDEBAR_BRAND_HTML, unsafe_allow_html=True)
@@ -900,7 +944,7 @@ def render_sidebar(
             on_click=_start_new_investigation,
         )
         _render_recent_activity()
-        _render_evidence_overview(evidence)
+        _render_evidence_overview(evidence, resource)
         if request_id:
             st.caption(f"Request trace ID: `{request_id}`")
 
@@ -1493,6 +1537,7 @@ def _render_main_content(
         if operational_report
         else [],
         request_id,
+        result.affected_resource if result else None,
     )
 
 

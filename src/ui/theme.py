@@ -32,8 +32,19 @@ def _wheel_svg(css_class: str) -> str:
 SIDEBAR_BRAND_HTML = (
     '<div class="brand">'
     f"{_wheel_svg('brand-logo')}"
-    '<div class="brand-title">Agentic Infrastructure Incident Investigator</div>'
+    '<div class="brand-title">Agentic<br>Infrastructure<br>'
+    "Incident Investigator</div>"
     "</div>"
+)
+
+SIDEBAR_CLOCK_ICON_HTML = (
+    '<svg class="sidebar-clock" viewBox="0 0 24 24" aria-hidden="true" '
+    'xmlns="http://www.w3.org/2000/svg">'
+    '<circle cx="12" cy="12" r="9" fill="none" stroke="currentColor" '
+    'stroke-width="2"/>'
+    '<path d="M12 7v5l3 2" fill="none" stroke="currentColor" '
+    'stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/>'
+    "</svg>"
 )
 
 HEADER_ICON_HTML = (
@@ -105,7 +116,14 @@ section[data-testid="stSidebar"] code {
     justify-content: flex-start;
 }
 .st-key-new_investigation button:hover { background: #3b74ff; }
-.sidebar-heading { font-weight: 600; margin: 1.6rem 0 0.5rem 0; }
+.sidebar-heading {
+    display: flex;
+    align-items: center;
+    gap: 0.55rem;
+    font-weight: 600;
+    margin: 1.6rem 0 0.5rem 0;
+}
+.sidebar-clock { width: 18px; height: 18px; color: #a7b6dc; }
 .activity-item {
     display: flex;
     align-items: center;

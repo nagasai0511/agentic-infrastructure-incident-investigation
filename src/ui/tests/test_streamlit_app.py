@@ -363,7 +363,10 @@ def test_streamlit_application_loads():
     assert not app.selectbox
     assert [button.label for button in app.button] == ["Submit", "New Investigation"]
     assert [button.label for button in app.sidebar.button] == ["New Investigation"]
-    assert "Agentic Infrastructure Incident Investigator" in app.sidebar.markdown[0].value
+    assert (
+        "Agentic<br>Infrastructure<br>Incident Investigator"
+        in app.sidebar.markdown[0].value
+    )
     assert any(
         "Kubernetes not checked yet" in item.value for item in app.markdown
     )
@@ -868,7 +871,8 @@ def test_sidebar_shows_trace_id_and_evidence_overview_beside_the_report():
     )
     assert ":material/deployed_code: Pod Details" in sidebar_markdown
     assert ":material/list_alt: Container Logs" in sidebar_markdown
-    assert ":material/event_note: Pod Events (insufficient)" in sidebar_markdown
+    assert ":material/stars: Pod Events (insufficient)" in sidebar_markdown
+    assert ":material/description: Resource Info" in sidebar_markdown
     assert not app.exception
 
 
@@ -955,13 +959,27 @@ def test_report_renders_findings_evidence_knowledge_and_citations():
     assert any("Recommendations" in item.value for item in app.subheader)
     assert not any(item.value == "**Diagnostic Steps**" for item in app.markdown)
     assert any("Review the pod status." in item.value for item in app.text)
-    assert any(
-        item.value == "Evidence 1: get_pod_details (Pod/checkout) /phase; "
-        "Knowledge 1: CrashLoop guide (knowledge_base/crashloop.md)"
-        for item in app.caption
-    )
     assert any("Evidence Details (1)" in item.label for item in app.expander)
     assert any("Knowledge References (1)" in item.label for item in app.expander)
+    evidence_captions = [item.value for item in app.expander[0].caption]
+    knowledge_captions = [item.value for item in app.expander[1].caption]
+    assert any(
+        "Evidence 1: get_pod_details (Pod/checkout) /phase" in item
+        for item in evidence_captions
+    )
+    assert any(
+        "Knowledge 1: CrashLoop guide (knowledge_base/crashloop.md)" in item
+        for item in knowledge_captions
+    )
+    nested_captions = evidence_captions + knowledge_captions
+    outside_captions = [item.value for item in app.caption]
+    for caption in nested_captions:
+        if caption in outside_captions:
+            outside_captions.remove(caption)
+    assert not any(
+        "Evidence 1:" in item or "Knowledge 1:" in item
+        for item in outside_captions
+    )
     assert "Evidence 1: get_pod_details" in rendered
     assert "Knowledge 1: CrashLoop guide" in rendered
     assert any(
@@ -1013,6 +1031,14 @@ def test_report_displays_synthesized_summaries_with_citations_and_details():
     assert "Review previous container logs." in rendered
     assert "Evidence 1: get_pod_details" in captions
     assert "Knowledge 1: CrashLoop guide" in captions
+    assert any(
+        "Evidence Summary: The pod is running." in item.value
+        for item in app.expander[0].text
+    )
+    assert any(
+        "Knowledge Summary: Review previous container logs." in item.value
+        for item in app.expander[1].text
+    )
     assert [item.label for item in app.expander] == [
         ":material/description: Evidence Details (1)",
         ":material/menu_book: Knowledge References (1)",
