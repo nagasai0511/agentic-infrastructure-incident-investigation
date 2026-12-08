@@ -556,6 +556,7 @@ def test_analyst_returns_cause_specific_action_for_intentional_test_failure():
                     "containers": [
                         {
                             "name": "test",
+                            "restart_count": 1,
                             "last_termination_state": {
                                 "terminated": {"exit_code": 1}
                             },
@@ -582,6 +583,47 @@ def test_analyst_returns_cause_specific_action_for_intentional_test_failure():
     assert [ref.json_pointer for ref in action.evidence_refs] == [
         "/current_logs",
         "/containers/0/last_termination_state/terminated/exit_code",
+    ]
+
+
+def test_analyst_derives_explicit_cause_when_bedrock_returns_no_cause():
+    model = SequenceChatModel([assessment_json()])
+    investigation_state = state(
+        evidence=[
+            parsed_kube_response(
+                "get_pod_details",
+                {
+                    "containers": [
+                        {
+                            "name": "test",
+                            "restart_count": 65,
+                            "last_termination_state": {
+                                "terminated": {"exit_code": 1}
+                            },
+                        }
+                    ]
+                },
+            ),
+            parsed_kube_response(
+                "get_container_logs",
+                {
+                    "container_name": "test",
+                    "current_logs": "Intentional test failure",
+                },
+            ),
+        ]
+    )
+
+    result = BedrockAnalyst(BedrockLLM(model))(investigation_state)
+
+    assert len(model.messages) == 1
+    assert "intentional test failure" in result.probable_causes[0].statement.lower()
+    assert "65 times" in result.confirmed_facts[1].statement
+    assert "Remove or disable the deliberate failure" in result.recommendations[0].action
+    assert [ref.evidence_index for ref in result.probable_causes[0].evidence_refs] == [
+        1,
+        0,
+        0,
     ]
 
 

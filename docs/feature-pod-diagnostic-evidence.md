@@ -16,12 +16,13 @@ incident investigator.
 - Updated diagnostic fallback behavior so it requests only checks that were
   missing or unsuccessful. It no longer asks engineers to repeat successful
   CrashLoopBackOff evidence reads.
-- Added a cause-specific recommendation when successful evidence explicitly
-  reports an intentional container failure and a nonzero termination exit
-  code. The recommendation cites the logs and exit code, and advises reviewing
-  the test container's startup command or application code, then rebuilding and
-  redeploying through the normal review process. The application remains
-  read-only and does not apply the change.
+- Added a deterministic, evidence-cited diagnosis when successful pod details
+  and logs establish a positive restart count, an explicit intentional test
+  failure, and a nonzero termination exit code. This fallback also works when
+  Bedrock returns no cause or an unsupported cause. It recommends removing or
+  disabling the deliberate failure, then rebuilding and redeploying the test
+  workload through the normal review process. A log entry records when this
+  rule applies. The application remains read-only and does not apply the change.
 - Preserved and included Sai's repeated-planner-call recovery changes, related
   tests, and documentation updates.
 - Fixed an invalid pytest fixture parameter in the analyst tests.
@@ -42,7 +43,7 @@ read-only Kubernetes Python client tools.
 
 ## Verification and Runtime
 
-- Full test suite: **227 passed, 3 skipped**. The skipped tests are opt-in live
+- Full test suite: **228 passed, 3 skipped**. The skipped tests are opt-in live
   Kubernetes and Bedrock checks.
 - Streamlit is running on port `8502` from Sai's checkout and returned HTTP
   `200` when checked.
@@ -53,6 +54,5 @@ read-only Kubernetes Python client tools.
 
 Branch: `feature/pod-diagnostic-evidence` (pushed to `origin`).
 
-- `0ce11d9` — Improve Kubernetes diagnostic evidence collection
-- `2c5b8c3` — Fix analyst test parameterization
-- `fba464e` — Recommend fix for intentional test failures
+The branch history contains the implementation, test setup correction,
+cause-specific recommendation, and this summary document.
