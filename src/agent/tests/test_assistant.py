@@ -1,7 +1,15 @@
 from datetime import datetime, timezone
+from unittest.mock import Mock
+
+import pytest
 
 from src.agent.assistant import build_assistant_graph, run_assistant
 from src.agent.bedrock import InvalidBedrockResponseError
+from src.agent.intake import (
+    BedrockIncidentIntake,
+    ClassificationResponse,
+    ResourceSelectionError,
+)
 from src.agent.state import (
     Assessment,
     EvidenceResponse,
@@ -288,6 +296,80 @@ def test_incident_routes_to_intake_and_preserves_original_description_on_resume(
     assert intake.prepare_calls == [description]
     assert investigations[0]["incident_description"] == description
     assert investigations[0]["affected_resource"] == selected
+
+
+@pytest.mark.parametrize(
+    ("kind", "verification_status"),
+    [("Pod", "success"), ("Deployment", "success"), ("Pod", "error")],
+)
+def test_explicit_resource_is_verified_before_automatic_investigation(
+    kind, verification_status
+):
+    description = f"Investigate {kind} frontend-123 behaving unexpectedly."
+    resource = Resource(kind=kind, namespace=NAMESPACE, name="frontend-123")
+    llm = Mock()
+    llm.invoke_json.return_value = ClassificationResponse(
+        incident_type="Unknown / Other",
+        incident_type_confidence="low",
+        resource_kind=kind,
+        resource_name=resource.name,
+        resource_confidence="high",
+        rationale="An exact resource is named, but the cause is unknown.",
+    )
+    events = []
+
+    def verify(selected):
+        events.append(("verify", selected))
+        return EvidenceResponse(
+            tool_name=(
+                "get_pod_details" if kind == "Pod" else "get_deployment_details"
+            ),
+            status=verification_status,
+            resource=selected,
+            evidence={},
+            source="kubernetes_api",
+            collected_at=NOW,
+            error=(
+                {"code": "API_TIMEOUT", "message": "Kubernetes request timed out."}
+                if verification_status == "error"
+                else None
+            ),
+        )
+
+    intake = BedrockIncidentIntake(
+        llm,
+        discoverer=lambda: [],
+        verifier=verify,
+        allowed_namespace=NAMESPACE,
+    )
+
+    def investigator(_graph, **kwargs):
+        events.append(("investigate", kwargs["affected_resource"]))
+        assert kwargs["incident_description"] == description
+        assert kwargs["incident_classification"].incident_type == "Unknown / Other"
+        return result(kwargs["affected_resource"])
+
+    workflow = build_assistant_graph(
+        classifier=StubClassifier(intent("INCIDENT_INVESTIGATION")),
+        intake=intake,
+        operational_tools=StubOperationalTools(),
+        investigation_graph=object(),
+        investigator=investigator,
+    )
+
+    if verification_status == "error":
+        with pytest.raises(ResourceSelectionError, match="API_TIMEOUT"):
+            run_assistant(workflow, description=description)
+        assert events == [("verify", resource)]
+    else:
+        response = run_assistant(workflow, description=description)
+        assert response.status == "investigation"
+        assert response.investigation_result.affected_resource == resource
+        assert events == [
+            ("verify", resource),
+            ("verify", resource),
+            ("investigate", resource),
+        ]
 
 
 def test_unknown_intent_returns_clarification_without_live_tool_calls():

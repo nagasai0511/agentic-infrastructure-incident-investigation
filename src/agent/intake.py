@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+from difflib import SequenceMatcher
 import re
 import time
 from collections.abc import Callable, Sequence
@@ -32,8 +33,18 @@ from .tracing import fingerprint, operation_scope, trace_event
 _NAME = re.compile(r"^[a-z0-9](?:[-a-z0-9.]*[a-z0-9])?$")
 _LABEL = re.compile(r"^[a-z0-9](?:[-a-z0-9]*[a-z0-9])?$")
 _MAX_CANDIDATES_FOR_MODEL = 40
+_MAX_CLARIFICATION_CANDIDATES = 5
 _MAX_SELECTION_PAYLOAD_CHARS = 20_000
 _OVERSIZED_INVENTORY = "Resource inventory is too large for model selection."
+_RESOURCE_STOP_WORDS = {
+    "a", "an", "and", "are", "as", "at", "be", "by", "check", "cluster",
+    "container", "containers", "deployment", "deployments", "describe",
+    "determine", "does", "for", "from",
+    "has", "in", "incident", "investigate", "is", "it", "its", "kubernetes",
+    "namespace", "of", "on", "or", "pod", "pods", "please", "report", "resource",
+    "service", "show",
+    "status", "the", "this", "to", "with", "workload",
+}
 
 
 class ClassificationResponse(BaseModel):
@@ -62,6 +73,10 @@ class ResourceSelectionError(ValueError):
     """The selected resource is invalid, unauthorized, or no longer exists."""
 
 
+class ResourceNotFoundError(ResourceSelectionError):
+    """A resource name could not be found in the approved namespace."""
+
+
 class BedrockIncidentIntake:
     """Classify a user description and resolve a verified cluster resource."""
 
@@ -83,6 +98,55 @@ class BedrockIncidentIntake:
             raise ValueError("Enter an incident description.")
 
         classification = self._classify(description.strip())
+        if (
+            classification.resource_confidence == "high"
+            and classification.resource_kind in {"Pod", "Deployment"}
+            and classification.resource_name is not None
+        ):
+            selected = Resource(
+                kind=classification.resource_kind,
+                namespace=self._allowed_namespace,
+                name=classification.resource_name,
+            )
+            preparation = IncidentPreparation(
+                incident_description=description.strip(),
+                classification=classification,
+                candidates=[],
+                selected_resource=selected,
+                suggested_candidate_ids=[],
+                clarification_message=None,
+            )
+            try:
+                self.verify_selection(
+                    preparation,
+                    resource_kind=selected.kind,
+                    resource_name=selected.name,
+                )
+            except ResourceNotFoundError:
+                trace_event(
+                    "intake.resource_name_rejected",
+                    level=30,
+                    reason="not_found",
+                    resolution="discovery_or_clarification",
+                )
+                classification = classification.model_copy(
+                    update={
+                        "resource_kind": "Unknown",
+                        "resource_name": None,
+                        "resource_confidence": "low",
+                    }
+                )
+            else:
+                trace_event(
+                    "intake.resource_selection_completed",
+                    selection_source="description",
+                    confidence=classification.resource_confidence,
+                    incident_type=classification.incident_type,
+                    selected_resource=selected.name,
+                    clarification_required=False,
+                )
+                return preparation
+
         discovery_started = time.perf_counter()
         trace_event(
             "kubernetes.discovery_requested",
@@ -131,21 +195,47 @@ class BedrockIncidentIntake:
         if len(candidate_ids) != len(set(candidate_ids)):
             raise ValueError("Resource discovery returned duplicate candidate IDs.")
 
-        if not candidates:
+        kind_hint = self._resource_kind_hint(
+            description.strip(), classification
+        )
+        kind_candidates = [
+            candidate
+            for candidate in candidates
+            if kind_hint is None or candidate.resource.kind == kind_hint
+        ]
+        ranked_candidates = self._rank_candidates(
+            description.strip(),
+            kind_candidates,
+            classification.incident_type,
+        )
+        trace_event(
+            "intake.resource_candidates_matched",
+            incident_type=classification.incident_type,
+            resource_kind=kind_hint,
+            discovered_count=len(candidates),
+            matching_count=len(ranked_candidates),
+        )
+        if not ranked_candidates:
             return IncidentPreparation(
                 incident_description=description.strip(),
                 classification=classification,
-                candidates=[],
+                candidates=candidates,
                 selected_resource=None,
                 suggested_candidate_ids=[],
                 clarification_message=(
                     "No resources were found in the approved namespace. "
                     "Enter a pod or deployment name to verify."
+                    if not candidates
+                    else "No discovered resource currently matches the reported "
+                    "symptoms. Provide the affected pod or deployment name "
+                    "or refine the incident description."
                 ),
             )
 
-        response = self._select_resource(description.strip(), classification, candidates)
-        candidate_by_id = {item.candidate_id: item for item in candidates}
+        response = self._select_resource(
+            description.strip(), classification, ranked_candidates
+        )
+        candidate_by_id = {item.candidate_id: item for item in ranked_candidates}
         returned_ids = [*response.candidate_ids]
         if response.selected_candidate_id is not None:
             returned_ids.append(response.selected_candidate_id)
@@ -165,7 +255,6 @@ class BedrockIncidentIntake:
         if (
             response.selected_candidate_id is not None
             and response.confidence == "high"
-            and len(candidates) <= _MAX_CANDIDATES_FOR_MODEL
         ):
             candidate = candidate_by_id[response.selected_candidate_id]
             if (
@@ -194,7 +283,30 @@ class BedrockIncidentIntake:
                     "incident_type_confidence": "high",
                 }
             )
-        suggested = response.candidate_ids or candidate_ids
+        suggested = response.candidate_ids or list(candidate_by_id)
+        if selected is None:
+            suggested = [
+                item.candidate_id
+                for item in ranked_candidates[:_MAX_CLARIFICATION_CANDIDATES]
+            ]
+        clarification_message = None
+        if selected is None:
+            if len(ranked_candidates) > _MAX_CLARIFICATION_CANDIDATES:
+                clarification_message = (
+                    f"Top {_MAX_CLARIFICATION_CANDIDATES} of "
+                    f"{len(ranked_candidates)} matching resources are shown. "
+                    "Select the affected resource or provide more details."
+                )
+            elif response.rationale == _OVERSIZED_INVENTORY:
+                clarification_message = (
+                    "The matching resource list is too large to compare "
+                    "automatically. Select a suggested resource or provide more details."
+                )
+            else:
+                clarification_message = (
+                    "The affected resource could not be identified confidently. "
+                    "Select a suggested resource or provide more details."
+                )
         trace_event(
             "intake.resource_selection_completed",
             selected_candidate_id=response.selected_candidate_id,
@@ -210,16 +322,158 @@ class BedrockIncidentIntake:
             candidates=candidates,
             selected_resource=selected,
             suggested_candidate_ids=suggested,
-            clarification_message=(
-                None
-                if selected is not None
-                else "Resource inventory is too large for automatic selection. "
-                "Select the affected resource."
-                if response.rationale == _OVERSIZED_INVENTORY
-                else "Live evidence does not uniquely confirm a resource. "
-                "Select the affected resource."
-            ),
+            clarification_message=clarification_message,
         )
+
+    @staticmethod
+    def _resource_kind_hint(
+        description: str,
+        classification: IncidentClassification,
+    ) -> ResourceKind | None:
+        mentions_pod = re.search(
+            r"\b(pods?|containers?)\b", description, re.IGNORECASE
+        )
+        mentions_deployment = re.search(
+            r"\b(deployments?|rollouts?|replicas?)\b", description, re.IGNORECASE
+        )
+        if mentions_pod and not mentions_deployment:
+            return "Pod"
+        if mentions_deployment and not mentions_pod:
+            return "Deployment"
+        if classification.resource_kind in {"Pod", "Deployment"}:
+            return classification.resource_kind
+        if classification.incident_type == "Deployment Failure":
+            return "Deployment"
+        if classification.incident_type in {
+            "CrashLoopBackOff", "ImagePullBackOff", "OOMKilled", "Pending Pod"
+        }:
+            return "Pod"
+        return None
+
+    @staticmethod
+    def _rank_candidates(
+        description: str,
+        candidates: list[ResourceCandidate],
+        incident_type: IncidentType,
+    ) -> list[ResourceCandidate]:
+        description_tokens = {
+            token
+            for token in re.findall(r"[a-z0-9]+", description.casefold())
+            if token not in _RESOURCE_STOP_WORDS and len(token) > 1
+        }
+        if "oomkilled" in description_tokens:
+            description_tokens.add("oom")
+
+        def candidate_score(candidate: ResourceCandidate) -> int:
+            evidence = candidate.evidence
+            evidence_score = BedrockIncidentIntake._evidence_match_score(
+                candidate, incident_type
+            )
+            name_parts = {
+                token.casefold()
+                for token in re.findall(
+                    r"[a-z0-9]+",
+                    candidate.resource.name
+                    + " "
+                    + " ".join(
+                        str(value)
+                        for value in (evidence.get("labels") or {}).values()
+                    ),
+                )
+                if len(token) > 1
+            }
+            overlap = description_tokens & name_parts
+            fuzzy_score = int(any(
+                SequenceMatcher(None, mentioned, name_part).ratio() >= 0.8
+                for mentioned in description_tokens - overlap
+                for name_part in name_parts - overlap
+                if min(len(mentioned), len(name_part)) >= 4
+            ))
+            return evidence_score + 4 * len(overlap) + fuzzy_score
+
+        scored = [(candidate_score(candidate), candidate) for candidate in candidates]
+        scored.sort(key=lambda item: item[0], reverse=True)
+        return [candidate for score, candidate in scored if score > 0]
+
+    @staticmethod
+    def _evidence_match_score(
+        candidate: ResourceCandidate,
+        incident_type: IncidentType,
+    ) -> int:
+        evidence = candidate.evidence
+        containers = evidence.get("containers", [])
+        events = evidence.get("events", [])
+        conditions = evidence.get("conditions", [])
+        if incident_type == "CrashLoopBackOff":
+            if any(
+                container.get("waiting_reason") == "CrashLoopBackOff"
+                for container in containers
+            ):
+                return 35
+            if any(
+                isinstance(container.get("restart_count"), int)
+                and container["restart_count"] > 0
+                for container in containers
+            ):
+                return 12
+            if any(
+                "crashloopbackoff" in str(event.get("message", "")).casefold()
+                for event in events
+            ):
+                return 25
+        elif incident_type == "ImagePullBackOff":
+            if any(
+                container.get("waiting_reason") in {"ImagePullBackOff", "ErrImagePull"}
+                for container in containers
+            ):
+                return 35
+            if any(
+                event.get("reason") in {"Failed", "BackOff", "ErrImagePull"}
+                and any(
+                    term in str(event.get("message", "")).casefold()
+                    for term in ("pull", "image", "manifest", "registry")
+                )
+                for event in events
+            ):
+                return 25
+        elif incident_type == "OOMKilled":
+            if any(
+                container.get("termination_reason") == "OOMKilled"
+                for container in containers
+            ):
+                return 35
+            if any(
+                "oomkilled" in str(event.get("message", "")).casefold()
+                for event in events
+            ):
+                return 25
+        elif incident_type == "Pending Pod":
+            if any(
+                condition.get("type") == "PodScheduled"
+                and condition.get("status") == "False"
+                for condition in conditions
+            ) or any(
+                event.get("reason") == "FailedScheduling"
+                for event in events
+            ):
+                return 35
+            if evidence.get("phase") == "Pending":
+                return 3 if any(
+                    container.get("waiting_reason") in {"ImagePullBackOff", "ErrImagePull"}
+                    for container in containers
+                ) else 12
+        elif incident_type == "Deployment Failure":
+            if any(
+                condition.get("reason") == "ProgressDeadlineExceeded"
+                for condition in conditions
+            ):
+                return 35
+            if BedrockIncidentIntake._has_relevant_evidence(candidate, incident_type):
+                return 20
+        elif incident_type == "Unknown / Other":
+            if BedrockIncidentIntake._has_relevant_evidence(candidate, incident_type):
+                return 8
+        return 0
 
     @staticmethod
     def _has_relevant_evidence(
@@ -285,7 +539,7 @@ class BedrockIncidentIntake:
                 )
             )
         return (
-            phase not in {"Running", "Succeeded"}
+            (phase is not None and phase not in {"Running", "Succeeded"})
             or any(
                 container.get("waiting_reason")
                 or container.get("termination_reason")
@@ -390,8 +644,8 @@ class BedrockIncidentIntake:
                     "selected resource."
                 )
             code = error.code
-            if code == "NOT_FOUND":
-                raise ResourceSelectionError(
+            if code in {"NOT_FOUND", "RESOURCE_NOT_FOUND"}:
+                raise ResourceNotFoundError(
                     "That resource was not found in online-boutique. Refresh the "
                     "candidate list or check the name."
                 )
@@ -412,22 +666,27 @@ class BedrockIncidentIntake:
             if (
                 not name
                 or not _NAME.fullmatch(name)
-                or name.casefold() not in description.casefold()
+                or re.search(
+                    rf"(?<![\w.-]){re.escape(name)}(?![\w-]|\.\w)",
+                    description,
+                ) is None
             ):
-                raise InvalidBedrockResponseError(
-                    "Bedrock classification returned a resource name not explicitly "
-                    "present in the incident description."
+                trace_event(
+                    "intake.resource_name_rejected",
+                    level=30,
+                    reason="invalid_or_not_explicitly_named",
+                    resolution="discovery_or_clarification",
                 )
-            response.resource_name = name
+                response.resource_name = None
+                response.resource_confidence = "low"
+            else:
+                response.resource_name = name
         incident_type = response.incident_type
-        if response.incident_type_confidence != "high":
+        if response.incident_type_confidence == "low":
             incident_type = "Unknown / Other"
         resource_kind = response.resource_kind
         resource_name = response.resource_name
-        if response.resource_confidence != "high":
-            resource_kind = "Unknown"
-            resource_name = None
-        if resource_kind == "Unknown":
+        if resource_kind == "Unknown" or response.resource_confidence != "high":
             resource_name = None
         try:
             classification = IncidentClassification(
@@ -475,7 +734,8 @@ class BedrockIncidentIntake:
         }
         # Do not let prompt truncation hide candidates and imply uniqueness.
         too_large = (
-            len(json.dumps(payload, ensure_ascii=False)) > _MAX_SELECTION_PAYLOAD_CHARS
+            len(candidates) > len(offered)
+            or len(json.dumps(payload, ensure_ascii=False)) > _MAX_SELECTION_PAYLOAD_CHARS
         )
         if not too_large:
             try:
@@ -520,9 +780,6 @@ class BedrockIncidentIntake:
             raise InvalidBedrockResponseError(
                 "Bedrock returned duplicate resource candidates."
             )
-        if len(candidates) > len(offered):
-            response.confidence = "low"
-            response.selected_candidate_id = None
         if response.incident_type_confidence != "high":
             response.incident_type = classification.incident_type
         try:
