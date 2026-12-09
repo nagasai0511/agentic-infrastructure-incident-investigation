@@ -317,6 +317,126 @@ def test_unknown_cause_is_reported_as_insufficient(facts):
     assert result.human_review_required
 
 
+def test_non_material_missing_information_caps_high_confidence_at_medium(
+    monkeypatch,
+):
+    trace_events = []
+    monkeypatch.setattr(
+        "src.agent.nodes.trace_event",
+        lambda event, **fields: trace_events.append((event, fields)),
+    )
+    tool = Mock(
+        return_value=response(
+            "get_pod_details",
+            {
+                "containers": [
+                    {
+                        "last_termination_state": {
+                            "terminated": {"reason": "OOMKilled"}
+                        }
+                    }
+                ]
+            },
+        )
+    )
+
+    result = investigate(
+        make_graph(
+            {"get_pod_details": tool},
+            lambda state: [call()],
+            lambda state: assessment(
+                causes=[
+                    finding(
+                        "The container was OOMKilled.",
+                        0,
+                        "/containers/0/last_termination_state/terminated/reason",
+                    )
+                ],
+                missing=["Node-level metrics could provide further context."],
+                confidence="high",
+            ),
+            max_iterations=1,
+        ),
+        incident_description="OOMKilled container",
+    )
+
+    assert result.assessment.confidence == "medium"
+    assessment_event = next(
+        fields
+        for event, fields in trace_events
+        if event == "investigation.assessment_completed"
+    )
+    assert assessment_event["model_confidence"] == "high"
+    assert assessment_event["confidence"] == "medium"
+    assert assessment_event["confidence_adjustment"] == "missing_information"
+
+
+def test_contradiction_prevents_medium_confidence():
+    tool = Mock(
+        return_value=response(
+            "get_pod_details", {"phase": "Pending", "condition": "FailedScheduling"}
+        )
+    )
+    result = investigate(
+        make_graph(
+            {"get_pod_details": tool},
+            lambda state: [call()],
+            lambda state: assessment(
+                causes=[finding("Scheduling is blocked.", 0, "/condition")],
+                contradictions=[
+                    Contradiction(
+                        description="Conditions disagree.",
+                        evidence_refs=[ref(0, "/phase"), ref(0, "/condition")],
+                    )
+                ],
+                confidence="medium",
+            ),
+            max_iterations=1,
+        ),
+        incident_description="Pending pod",
+    )
+
+    assert result.assessment.confidence == "low"
+
+
+def test_insufficient_optional_evidence_caps_high_confidence_at_medium():
+    details = Mock(return_value=response("get_pod_details", {}, "insufficient"))
+    logs = Mock(
+        return_value=response(
+            "get_container_logs",
+            {"current_logs": "The container was terminated with OOMKilled."},
+        )
+    )
+    result = investigate(
+        make_graph(
+            {"get_pod_details": details, "get_container_logs": logs},
+            lambda state: [
+                call(),
+                call("get_container_logs", container_name="test", tail_lines=50),
+            ],
+            lambda state: assessment(
+                causes=[
+                    finding(
+                        "The container was terminated with OOMKilled.",
+                        1,
+                        "/current_logs",
+                    )
+                ],
+                confidence="high",
+            ),
+            max_iterations=1,
+        ),
+        incident_description="OOMKilled container",
+    )
+
+    assert result.assessment.confidence == "medium"
+    assert len(result.assessment.probable_causes) == 1
+    assert any(
+        "get_pod_details returned insufficient" in item
+        for item in result.assessment.missing_information
+    )
+
+
 @pytest.mark.parametrize(
     "failure",
     [TimeoutError("timeout"), ConnectionError("offline"), KnowledgeRetrievalError("offline")],

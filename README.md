@@ -86,11 +86,11 @@ knowledge summaries with citations, and retain source details in expandable
 sections. Summary generation makes an additional Bedrock request when there
 are confirmed facts or retrieved passages; if it fails, the investigation
 report and source details remain available with a warning.
-The UI retries the complete read-only investigation once after a Bedrock
-response-validation failure or an unsupported diagnostic claim. A separate,
-delayed retry is allowed for explicit Bedrock throttling, so the maximum is
-three full attempts. If validation still fails, the app shows an
-insufficient-evidence assessment or the resulting safe error.
+The assistant retries the complete read-only request once after a delay for an
+explicit retryable Bedrock throttle. Individual assessment and summary
+validation failures may receive one correction attempt; other failures remain
+visible. When the discovered inventory is too large for safe model selection,
+the user selects a resource rather than relying on an incomplete inventory.
 The LangGraph backend does not currently expose per-stage progress events, so
 the UI reports the overall running state rather than inventing stage updates.
 
@@ -101,6 +101,11 @@ The UI is a dark dashboard. `.streamlit/config.toml` sets the dark theme, and
 with `st.markdown(..., unsafe_allow_html=True)`; no new framework is used. The
 theme module contains trusted constants only, and every cluster-, user- or
 model-derived value placed in raw HTML goes through `html.escape`.
+
+To check the clarification form in a browser, choose a **Discovered resources**
+entry and switch **Manual resource type** to **Deployment**. Before submitting,
+both closed dropdowns should show their selected labels; only **Continue
+investigation** should look like a blue action button within that form.
 
 - **Sidebar:** the *New Investigation* button clears the current request;
   *Recent Activity* lists the last five completed requests (type and relative

@@ -2,7 +2,7 @@ from datetime import datetime, timezone
 
 import pytest
 
-from src.agent.bedrock import InvalidBedrockResponseError
+from src.agent.bedrock import BedrockSchemaValidationError, InvalidBedrockResponseError
 from src.agent.state import (
     Assessment,
     EvidenceResponse,
@@ -109,3 +109,32 @@ def test_summarizer_preserves_original_citations_and_limits_input():
 def test_summarizer_rejects_invalid_citations(response):
     with pytest.raises(InvalidBedrockResponseError):
         BedrockInvestigationSummarizer(StubLLM(response))(investigation())
+
+
+@pytest.mark.parametrize("first_failure", ["schema", "citation"])
+def test_summarizer_corrects_invalid_response_once(first_failure):
+    class CorrectingLLM:
+        def __init__(self):
+            self.calls = 0
+
+        def invoke_json(self, *, system_prompt, payload, output_model):
+            self.calls += 1
+            if self.calls == 1 and first_failure == "schema":
+                raise BedrockSchemaValidationError("Invalid schema")
+            return output_model.model_validate({
+                "evidence": [{
+                    "statement": "The pod is running.",
+                    "evidence_refs": [{
+                        "evidence_index": 0,
+                        "json_pointer": "/missing" if self.calls == 1 else "/phase",
+                    }],
+                    "knowledge_refs": [],
+                }],
+                "knowledge": [],
+            })
+
+    llm = CorrectingLLM()
+    summary = BedrockInvestigationSummarizer(llm)(investigation())
+
+    assert llm.calls == 2
+    assert summary.evidence[0].evidence_refs[0].json_pointer == "/phase"

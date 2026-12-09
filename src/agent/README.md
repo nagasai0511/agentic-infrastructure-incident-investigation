@@ -51,6 +51,9 @@ Configuration variables in `.env.example`:
 The API key must be authorized for the selected model and region. Ensure the
 identity policy allows `bedrock:CallWithBearerToken` for API-key authentication
 and `bedrock:InvokeModel` for the selected model or inference profile.
+For the POC, `qwen.qwen3-32b-v1:0` is a tested option when available in the
+configured Bedrock region. Model access and pricing depend on the AWS account
+and region; set it explicitly in the deployed `.env`.
 
 The client uses `ChatBedrockConverse`, deterministic temperature by default,
 configured output limits, request timeouts, and bounded SDK retries. Responses
@@ -72,12 +75,36 @@ pointer, unsupported diagnostic claim, invalid recommendation citation, or
 unsupported contradiction also receives one bounded correction attempt.
 The model receives a bounded list of valid pointers for successful evidence
 records. Pointer correction feedback identifies the failing section, item,
-reference index, and pointer in the untrusted correction context. Missing
+reference index, and pointer in the untrusted correction context, plus up to
+five `suggested_pointers`: existing pointers from the same successful record
+that end with the cited leaf key and contain the cited path segments in order
+(for example `/containers/0/resources/limits/memory` for a guessed
+`/containers/0/limits/memory`). Suggestions are hints only; the corrected
+citation is validated again and nothing is substituted for the model. Missing
 fields, malformed pointers, and out-of-range list pointers all use the same
 single correction attempt; paths are never guessed or silently broadened to
-whole-record citations. If a corrected diagnosis, recommendation, or contradiction remains
-unsupported, it is omitted and the missing evidence is reported with low or
-insufficient confidence. Invalid pointers still fail explicitly.
+whole-record citations. For an `OOMKilled` claim, correction guidance
+specifically requests the exact valid pointer to the termination reason; an
+exit code, restart count, or memory limit alone is not sufficient. If a
+corrected diagnosis, recommendation, or contradiction remains unsupported, it
+is omitted and the missing evidence is reported with low or insufficient
+confidence. Unsupported diagnostic items are omitted individually so
+independently supported findings remain; recommendations are cleared if no
+supported probable cause remains. If a corrected finding, recommendation, or
+contradiction still cites a pointer that does not exist, that whole item is
+omitted (not just its citation), Missing Information records the omission,
+confidence drops from `high` to `medium` (or becomes `insufficient` when no
+probable cause remains), and the `assessment.invalid_pointer_items_omitted`
+trace event records the section, item, evidence index, and structural pointer
+of each omitted item. The investigation no longer fails because of a citation
+path alone.
+An out-of-range knowledge citation also receives one correction attempt; if
+it remains invalid, the entire affected item is omitted, the omission is
+reported, and confidence is reduced. Invalid summary schemas or citations
+receive one correction attempt; if it fails, the report remains available with
+its existing summary warning. Oversized resource inventories bypass automatic
+model selection and require the user to select a discovered resource, so
+truncation cannot conceal alternatives.
 
 To send a minimal connectivity request (no incident or cluster data) to AWS:
 
@@ -209,6 +236,14 @@ embed an unrestricted cluster dump. See `src/rag/README.md` for index setup and
 limitations. The adapter returns source metadata and cosine distance.
 
 ## Mock evaluation and live validation
+
+Confidence is calibrated conservatively: a general missing-information item
+alone caps `high` at `medium`, while contradictions, failed evidence tools, or
+retrieval failures cap a supported diagnosis at `low`. An evidence tool that
+returns `insufficient` is reported as missing information and caps `high` at
+`medium`, but does not by itself force `low`. Without a supported probable
+cause or successful live evidence, confidence is `insufficient`.
+Assessment traces record both the model's confidence and the calibrated result.
 
 The mocked suite covers the five incident scenarios, relevant tool selection,
 iterative collection when information is missing, evidence references,

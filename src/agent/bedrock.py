@@ -77,6 +77,10 @@ class IncompleteBedrockResponseError(InvalidBedrockResponseError):
     """Bedrock stopped before completing the requested structured response."""
 
 
+class BedrockInputSizeError(ValueError):
+    """Sanitized input exceeds the bounded Bedrock prompt size."""
+
+
 @dataclass(frozen=True)
 class BedrockSettings:
     region: str
@@ -261,7 +265,9 @@ def sanitize_for_prompt(value: object, *, max_chars: int = _MAX_INPUT_CHARS) -> 
 
     sanitized = sanitize(value)
     if len(json.dumps(sanitized, ensure_ascii=False)) > max_chars + 2_000:
-        raise ValueError("Sanitized Bedrock input exceeds the configured size limit.")
+        raise BedrockInputSizeError(
+            "Sanitized Bedrock input exceeds the configured size limit."
+        )
     return sanitized
 
 
@@ -286,7 +292,9 @@ class BedrockLLM:
         safe_payload = sanitize_for_prompt(payload)
         input_json = json.dumps(safe_payload, ensure_ascii=False, separators=(",", ":"))
         if len(input_json) > _MAX_INPUT_CHARS + 2_000:
-            raise ValueError("Sanitized Bedrock input exceeds the configured size limit.")
+            raise BedrockInputSizeError(
+                "Sanitized Bedrock input exceeds the configured size limit."
+            )
         messages = [
             SystemMessage(
                 content=(

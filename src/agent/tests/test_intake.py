@@ -2,7 +2,7 @@ from datetime import datetime, timezone
 
 import pytest
 
-from src.agent.bedrock import InvalidBedrockResponseError
+from src.agent.bedrock import BedrockInputSizeError, InvalidBedrockResponseError
 from src.agent.intake import BedrockIncidentIntake
 from src.agent.state import (
     EvidenceResponse,
@@ -186,6 +186,44 @@ def test_low_confidence_classification_stays_unknown():
 
     assert prepared.classification.incident_type == "Unknown / Other"
     assert prepared.selected_resource is None
+
+
+def test_large_discovery_inventory_requests_clarification_without_model_selection():
+    candidates = [
+        candidate(name=f"pod-{index}", evidence={
+            "phase": "Pending",
+            "events": [{"message": "x" * 300} for _ in range(5)],
+        })
+        for index in range(20)
+    ]
+    llm = SequenceLLM([classification("Pending Pod")])
+    intake, _ = make_intake(llm, candidates)
+
+    prepared = intake.prepare("A pod is stuck Pending.")
+
+    assert prepared.selected_resource is None
+    assert prepared.suggested_candidate_ids == [item.candidate_id for item in candidates]
+    assert "too large" in prepared.clarification_message
+    assert len(llm.calls) == 1
+
+
+@pytest.mark.parametrize("failure", ["size", "missing_identity"])
+def test_sanitization_loss_requests_clarification(monkeypatch, failure):
+    def sanitize(_payload):
+        if failure == "size":
+            raise BedrockInputSizeError("Input is too large.")
+        return {"candidates": [{}]}
+
+    monkeypatch.setattr("src.agent.intake.sanitize_for_prompt", sanitize)
+    resource_candidate = candidate(evidence={"phase": "Pending"})
+    llm = SequenceLLM([classification("Pending Pod")])
+    intake, _ = make_intake(llm, [resource_candidate])
+
+    prepared = intake.prepare("A pod is stuck Pending.")
+
+    assert prepared.selected_resource is None
+    assert prepared.suggested_candidate_ids == [resource_candidate.candidate_id]
+    assert len(llm.calls) == 1
 
 
 def test_live_evidence_can_refine_unknown_classification():

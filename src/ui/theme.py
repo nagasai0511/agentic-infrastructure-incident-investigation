@@ -222,7 +222,7 @@ div[data-testid="stForm"] div[data-testid="stTextAreaRootElement"] {
 div[data-testid="stForm"] div[data-testid="stTextAreaRootElement"]:focus-within {
     border-color: rgba(37, 99, 255, 0.6);
 }
-div[data-testid="stForm"] button {
+div[data-testid="stFormSubmitButton"] button {
     width: 100%;
     background: var(--blue);
     border: none;
@@ -233,7 +233,7 @@ div[data-testid="stForm"] button {
     white-space: nowrap;
     box-shadow: 0 0 18px rgba(37, 99, 255, 0.45);
 }
-div[data-testid="stForm"] button p { white-space: nowrap; overflow: visible; }
+div[data-testid="stFormSubmitButton"] button p { white-space: nowrap; overflow: visible; }
 
 /* Result banner */
 .st-key-banner_complete {

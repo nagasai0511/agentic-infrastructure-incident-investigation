@@ -184,9 +184,12 @@ gaps with assumptions. Confidence rubric:
 - high: a clear likely cause has direct, consistent evidence and no material
   unresolved gaps or contradictions;
 - medium: a likely cause has direct evidence, but corroboration is limited;
-- low: evidence is indirect, incomplete, or materially conflicting;
+- low: evidence is indirect, materially incomplete, or materially conflicting;
 - insufficient: no probable cause is supported by successful live evidence.
-Any material missing information or contradiction prevents high confidence.
+General follow-up information that is not needed to support the likely cause
+does not by itself make confidence low. A material unresolved gap or any
+contradiction prevents high confidence; contradictions or failed evidence
+prevent confidence above low.
 
 Use knowledge references only for retrieved guidance, never as proof of live
 cluster state. Use zero-based knowledge_refs indexes into the exact supplied
