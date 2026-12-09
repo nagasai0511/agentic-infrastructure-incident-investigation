@@ -71,6 +71,7 @@ from src.ui.theme import (
 
 LOGGER = logging.getLogger(__name__)
 RAG_DATABASE = PROJECT_ROOT / "src" / "rag" / "db"
+_NO_MATCHING_RESOURCE = "__none_of_these__"
 _REMINDER = (
     "These findings are AI-generated recommendations. Review the evidence and "
     "validate the suggested actions before making infrastructure changes."
@@ -1028,7 +1029,25 @@ def _candidate_label(candidate) -> str:
             int(container.get("restart_count") or 0)
             for container in evidence.get("containers", [])
         )
+        reasons = [
+            container.get("waiting_reason") or container.get("termination_reason")
+            for container in evidence.get("containers", [])
+            if container.get("waiting_reason") or container.get("termination_reason")
+        ]
+        reasons.extend(
+            condition.get("reason")
+            for condition in evidence.get("conditions", [])
+            if condition.get("status") == "False" and condition.get("reason")
+        )
+        reasons.extend(
+            event.get("reason")
+            for event in evidence.get("events", [])
+            if event.get("reason")
+        )
+        reasons = list(dict.fromkeys(reasons))
         details = f"phase={evidence.get('phase') or 'unknown'}, restarts={restarts}"
+        if reasons:
+            details += f", signals={', '.join(reasons[:3])}"
     else:
         details = (
             f"ready={evidence.get('ready_replicas', 0)}/"
@@ -1144,10 +1163,12 @@ def _render_resource_clarification(
     with st.form("resource_clarification"):
         candidate_id = st.selectbox(
             "Discovered resources",
-            options=["", *offered_ids],
+            options=["", *offered_ids, _NO_MATCHING_RESOURCE],
             format_func=lambda value: (
-                "Choose a discovered resource"
+                "Choose a matching resource"
                 if not value
+                else "None of these — enter resource name"
+                if value == _NO_MATCHING_RESOURCE
                 else _candidate_label(candidates_by_id[value])
             ),
         )
@@ -1162,16 +1183,22 @@ def _render_resource_clarification(
         preparation.incident_description,
     )
     st.session_state["last_request_trace_id"] = request_id
-    if not candidate_id and not resource_name.strip():
+    selected_candidate_id = (
+        None if candidate_id in {"", _NO_MATCHING_RESOURCE} else candidate_id
+    )
+    if not selected_candidate_id and not resource_name.strip():
         trace_event(
             "application.request_failed",
             level=40,
             entrypoint="resource_clarification",
             failure_type="InputValidationError",
-            failure_detail="No discovered resource or manual resource name was selected.",
+            failure_detail="No suggested or manual resource was selected.",
         )
         end_request_trace(trace_token)
-        st.error("Select a discovered resource or enter a resource name.")
+        st.error(
+            "Select a matching resource, or choose 'None of these' and enter "
+            "a resource name."
+        )
         return
 
     try:
@@ -1181,8 +1208,8 @@ def _render_resource_clarification(
             state="running",
             expanded=True,
         ) as status:
-            if candidate_id:
-                resource = candidates_by_id[candidate_id].resource
+            if selected_candidate_id:
+                resource = candidates_by_id[selected_candidate_id].resource
             else:
                 resource = Resource(
                     kind=resource_kind,

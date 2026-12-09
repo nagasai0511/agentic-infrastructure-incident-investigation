@@ -102,9 +102,12 @@ An out-of-range knowledge citation also receives one correction attempt; if
 it remains invalid, the entire affected item is omitted, the omission is
 reported, and confidence is reduced. Invalid summary schemas or citations
 receive one correction attempt; if it fails, the report remains available with
-its existing summary warning. Oversized resource inventories bypass automatic
-model selection and require the user to select a discovered resource, so
-truncation cannot conceal alternatives.
+its existing summary warning. Known incident types narrow the discovered
+inventory by live symptom evidence before applying model size limits.
+Unrelated resources therefore do not force clarification. If the matching
+inventory still exceeds the candidate-count or payload limit, intake requests
+user selection without sending a truncated subset to the model. An explicitly
+identified pod or deployment first receives a targeted read-only verification.
 
 To send a minimal connectivity request (no incident or cluster data) to AWS:
 
@@ -220,11 +223,47 @@ For a foreground Streamlit process, search its terminal output for the same
 ## Description-only intake
 
 The Streamlit composition root builds `BedrockIncidentIntake` through
-`build_bedrock_intake`. It validates a structured Bedrock classification,
-discovers bounded pod/deployment summaries in the approved namespace, and
-requires live evidence before accepting an automatic resource selection.
-Ambiguous results are returned for user clarification; the chosen resource is
-verified with an existing read-only evidence tool before `investigate` starts.
+`build_bedrock_intake`. It validates a structured Bedrock classification.
+An unambiguous, high-confidence Pod or Deployment target whose exact name
+appears in the description proceeds directly to read-only verification, without
+inventory discovery or a second model selection call. Resource identity does
+not require the reported symptom to be visible yet or the incident type to be
+known. Names must match complete, case-sensitive resource-name tokens, not
+prefixes of other resource names. If the classifier guesses a name that is
+invalid or not explicitly present, intake discards that name, sets resource
+confidence to low, and logs `intake.resource_name_rejected` without the rejected
+name. It preserves incident classification and continues through discovery or
+user clarification instead of failing the request.
+If a name hint is present in the description but Kubernetes reports it missing,
+intake also discards the hint and falls back to discovery. Permission failures,
+timeouts and other verification errors are not treated as missing names.
+
+Otherwise, intake discovers bounded pod/deployment summaries in the approved
+namespace. A Pod/Deployment hint is retained independently from the resource
+name and filters the candidate kinds. Medium-confidence incident categories
+are retained for matching; low-confidence categories remain `Unknown / Other`.
+Intake ranks the scoped candidates using directly relevant live symptom
+evidence, name/label token overlap, and partial-token similarity. Image-pull
+back-off and scheduling failures can both have Pending phase; container status
+and conditions are supplied to model selection for disambiguation.
+
+A high-confidence model selection of one resource with corroborating live
+evidence proceeds automatically even when no name was provided. Model
+selection considers the full ranked match set when it fits the payload limits.
+If it does not fit, intake requests clarification rather than asking the model
+to choose from a truncated set. When clarification is needed, the dropdown
+offers at most five ranked suggestions and allows manual entry if none fit.
+The UI shows each pod's phase, restart count and available
+waiting/termination reason. If fewer candidates match but selection remains
+uncertain, the UI offers the matching resources rather than unrelated healthy
+ones. If nothing matches, intake requests the resource name or a more specific
+description.
+
+Both explicitly named and inferred resources are verified with an existing
+read-only evidence tool immediately before `investigate` starts. The initial
+named-resource check does not replace this execution-time verification;
+resources can disappear between selection and investigation. Failed
+execution-time verification stops the investigation with an explicit error.
 The classification is passed to the existing graph as provisional context,
 not as evidence. Discovery and clarification do not add tools to the model's
 registered Kubernetes tool list.

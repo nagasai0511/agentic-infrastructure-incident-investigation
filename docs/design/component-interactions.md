@@ -23,8 +23,14 @@ requests and coordinate incident investigation.
 2. The Bedrock intent classifier validates the requested workflow and scope.
 3. Operational intents collect bounded list evidence and generate a
    deterministic status summary without invoking RAG or incident analysis.
-4. Incident intent runs resource discovery and pauses for clarification when
-   evidence does not uniquely identify a resource.
+4. Incident intent verifies an unambiguous explicitly named pod or deployment.
+   If no target is named or its name hint is not found, discovery matches the
+   reported symptoms against live resource summaries, scoped to the inferred
+   resource kind and ranked by evidence plus name/label similarity. A confident,
+   evidence-supported selection proceeds without user input. For ambiguous
+   matches, show only the top five ranked candidates; evaluate ambiguity across
+   the full match set before limiting the choices. Identifying a target does
+   not confirm the reported root cause.
 5. After resource verification, the existing Bedrock-backed planner selects
    registered read tools.
 6. Tool responses are validated against the evidence contract.

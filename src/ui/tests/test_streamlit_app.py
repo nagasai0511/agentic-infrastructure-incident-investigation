@@ -3,6 +3,7 @@ import os
 from pathlib import Path
 import subprocess
 import sys
+from unittest.mock import Mock, call
 
 import pytest
 from streamlit.testing.v1 import AppTest
@@ -33,7 +34,12 @@ from src.ui.streamlit_app import (
     run_investigation,
 )
 from src.tools.kubernetes.client import APPROVED_NAMESPACE
-from src.agent.intake import ResourceSelectionError
+from src.agent.intake import (
+    BedrockIncidentIntake,
+    ClassificationResponse,
+    ResourceSelectionError,
+    SelectionResponse,
+)
 
 APP_PATH = Path(__file__).resolve().parents[1] / "streamlit_app.py"
 NOW = datetime.now(timezone.utc)
@@ -254,6 +260,7 @@ class StubOperationalTools:
 
 def make_runtime(
     *,
+    intake=None,
     preparation=None,
     planned_calls=None,
     intent="INCIDENT_INVESTIGATION",
@@ -264,7 +271,7 @@ def make_runtime(
 ):
     planned_calls = planned_calls if planned_calls is not None else []
     graph = build_mock_graph(planned_calls)
-    intake = StubIntake(preparation or make_preparation())
+    intake = intake or StubIntake(preparation or make_preparation())
     intent_values = [intent, *(followup_intents or [])]
     classifications = [
         IntentClassification(
@@ -616,6 +623,219 @@ def test_valid_input_invokes_existing_langgraph_workflow():
     assert planner_calls[0] == (description, classification)
 
 
+def test_named_resource_submission_investigates_without_resource_dropdown():
+    description = "Pod checkout is in CrashLoopBackOff. Investigate its restarts."
+    resource = Resource(kind="Pod", namespace=APPROVED_NAMESPACE, name="checkout")
+    llm = Mock()
+    llm.invoke_json.return_value = ClassificationResponse(
+        incident_type="CrashLoopBackOff",
+        incident_type_confidence="high",
+        resource_kind="Pod",
+        resource_name=resource.name,
+        resource_confidence="high",
+        rationale="An exact affected pod is named.",
+    )
+    discoverer = Mock(return_value=[])
+    verifier = Mock(
+        return_value=EvidenceResponse(
+            tool_name="get_pod_details",
+            status="success",
+            resource=resource,
+            evidence={"phase": "Running"},
+            source="mock",
+            collected_at=NOW,
+            error=None,
+        )
+    )
+    intake = BedrockIncidentIntake(
+        llm,
+        discoverer=discoverer,
+        verifier=verifier,
+        allowed_namespace=APPROVED_NAMESPACE,
+    )
+    runtime, planner_calls = make_runtime(intake=intake)
+    app = main_app_for_runtime(runtime).run()
+    app.text_area[0].set_value(description)
+    app.button[0].click().run()
+
+    assert not app.exception
+    assert not app.selectbox
+    assert not any(
+        "Resource clarification required" in item.value for item in app.subheader
+    )
+    assert app.session_state["investigation_status"] == "completed"
+    assert (
+        app.session_state["latest_investigation"]["affected_resource"]
+        == resource.model_dump()
+    )
+    assert planner_calls[0][0] == description
+    assert verifier.call_args_list == [call(resource), call(resource)]
+    discoverer.assert_not_called()
+
+
+@pytest.mark.parametrize(
+    ("matching_count", "missing_name_hint"),
+    [(1, False), (1, True), (2, False), (8, False)],
+)
+def test_symptom_only_submission_resolves_or_lists_matching_resources(
+    matching_count, missing_name_hint
+):
+    description = (
+        "The checkout-test workload is repeatedly restarting with CrashLoopBackOff."
+        if missing_name_hint
+        else "A pod is repeatedly restarting with CrashLoopBackOff."
+    )
+    matching = [
+        ResourceCandidate(
+            candidate_id=f"Pod/checkout-{index}",
+            resource=Resource(
+                kind="Pod", namespace=APPROVED_NAMESPACE, name=f"checkout-{index}"
+            ),
+            evidence={
+                "phase": "Running",
+                "containers": [{"waiting_reason": "CrashLoopBackOff"}],
+            },
+        )
+        for index in range(matching_count)
+    ]
+    unrelated = [
+        ResourceCandidate(
+            candidate_id=f"Pod/healthy-{index}",
+            resource=Resource(
+                kind="Pod", namespace=APPROVED_NAMESPACE, name=f"healthy-{index}"
+            ),
+            evidence={"phase": "Running", "containers": [{"restart_count": 0}]},
+        )
+        for index in range(45)
+    ]
+    llm = Mock()
+    llm.invoke_json.side_effect = [
+        ClassificationResponse(
+            incident_type="CrashLoopBackOff",
+            incident_type_confidence="high",
+            resource_kind="Pod",
+            resource_name="checkout-test" if missing_name_hint else None,
+            resource_confidence="high" if missing_name_hint else "low",
+            rationale="The description reports repeated restarts.",
+        ),
+        SelectionResponse(
+            selected_candidate_id=matching[0].candidate_id if matching_count == 1 else None,
+            candidate_ids=[item.candidate_id for item in matching],
+            confidence="high" if matching_count == 1 else "medium",
+            incident_type="CrashLoopBackOff",
+            incident_type_confidence="high",
+            rationale="Selection is based on live restart evidence.",
+        ),
+    ]
+
+    def verify(resource):
+        missing = resource.name == "checkout-test"
+        return EvidenceResponse(
+            tool_name="get_pod_details",
+            status="error" if missing else "success",
+            resource=resource,
+            evidence={},
+            source="mock",
+            collected_at=NOW,
+            error={"code": "NOT_FOUND", "message": "Not found."} if missing else None,
+        )
+
+    verifier = Mock(side_effect=verify)
+    intake = BedrockIncidentIntake(
+        llm,
+        discoverer=lambda: [*unrelated, *matching],
+        verifier=verifier,
+        allowed_namespace=APPROVED_NAMESPACE,
+    )
+    runtime, planner_calls = make_runtime(intake=intake)
+    app = main_app_for_runtime(runtime).run()
+    app.text_area[0].set_value(description)
+    app.button[0].click().run()
+
+    assert not app.exception
+    assert not app.error
+    chosen = matching[min(matching_count, 5) - 1]
+    if matching_count == 1:
+        assert not app.selectbox
+    else:
+        assert app.session_state["investigation_status"] == "awaiting_resource"
+        assert len(app.selectbox[0].options) == min(matching_count, 5) + 2
+        assert not any("healthy-" in label for label in app.selectbox[0].options)
+        if matching_count > 5:
+            assert any(
+                f"Top 5 of {matching_count}" in item.value
+                for item in app.info
+            )
+        assert planner_calls == []
+        verifier.assert_not_called()
+        app.selectbox[0].select(chosen.candidate_id)
+        next(
+            button for button in app.button if button.label == "Continue investigation"
+        ).click().run()
+
+    assert not app.exception
+    assert not app.error
+    assert app.session_state["investigation_status"] == "completed"
+    assert (
+        app.session_state["latest_investigation"]["affected_resource"]
+        == chosen.resource.model_dump()
+    )
+    assert planner_calls[0][0] == description
+    assert verifier.call_args == call(chosen.resource)
+
+
+def test_unverified_model_resource_name_shows_clarification_instead_of_error():
+    description = "A container was OOMKilled. Investigate the termination."
+    candidates = [
+        ResourceCandidate(
+            candidate_id=f"Pod/{name}",
+            resource=Resource(kind="Pod", namespace=APPROVED_NAMESPACE, name=name),
+            evidence={"containers": [{"termination_reason": "OOMKilled"}]},
+        )
+        for name in ("checkout-123", "checkout-456")
+    ]
+    llm = Mock()
+    llm.invoke_json.side_effect = [
+        ClassificationResponse(
+            incident_type="OOMKilled",
+            incident_type_confidence="high",
+            resource_kind="Pod",
+            resource_name="oom",
+            resource_confidence="high",
+            rationale="The description reports a memory-related termination.",
+        ),
+        SelectionResponse(
+            selected_candidate_id=None,
+            candidate_ids=[item.candidate_id for item in candidates],
+            confidence="medium",
+            incident_type="OOMKilled",
+            incident_type_confidence="high",
+            rationale="Two pods have matching termination evidence.",
+        ),
+    ]
+    verifier = Mock()
+    intake = BedrockIncidentIntake(
+        llm,
+        discoverer=lambda: candidates,
+        verifier=verifier,
+        allowed_namespace=APPROVED_NAMESPACE,
+    )
+    runtime, planner_calls = make_runtime(intake=intake)
+    app = main_app_for_runtime(runtime).run()
+    app.text_area[0].set_value(description)
+    app.button[0].click().run()
+
+    assert not app.exception
+    assert not app.error
+    assert any("Resource clarification required" in item.value for item in app.subheader)
+    assert app.session_state["investigation_status"] == "awaiting_resource"
+    assert "latest_investigation" not in app.session_state
+    assert len(app.selectbox[0].options) == 4
+    assert app.text_area[0].value == description
+    assert planner_calls == []
+    verifier.assert_not_called()
+
+
 def test_ambiguous_resource_prompts_and_resumes_with_original_description():
     description = "The frontend application is unavailable and its pod is restarting."
     candidates = [
@@ -648,7 +868,7 @@ def test_ambiguous_resource_prompts_and_resumes_with_original_description():
     assert "Your original description is retained." in "\n".join(
         item.value for item in app.caption
     )
-    assert len(app.selectbox[0].options) == 3
+    assert len(app.selectbox[0].options) == 4
     next(button for button in app.button if button.label == "Submit").click().run()
     assert runtime.intake.prepare_calls == 1
     assert app.text_area[0].value == description
@@ -763,6 +983,7 @@ def test_no_discovered_resources_offers_manual_resource_fallback():
 
     assert app.selectbox[0].value == ""
     assert "Manual resource name" in [item.label for item in app.text_input]
+    app.selectbox[0].select("__none_of_these__")
     app.selectbox[1].select("Pod")
     app.text_input[0].set_value("frontend-manual")
     next(button for button in app.button if button.label == "Continue investigation").click().run()
