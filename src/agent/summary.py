@@ -4,7 +4,7 @@ from .analyst import BedrockAnalyst
 from .bedrock import BedrockLLM, InvalidBedrockResponseError
 from .prompts import INVESTIGATION_SUMMARY_PROMPT
 from .state import Assessment, InvestigationResult, InvestigationSummary
-from .tracing import operation_scope
+from .tracing import operation_scope, trace_event
 
 
 class BedrockInvestigationSummarizer:
@@ -21,12 +21,35 @@ class BedrockInvestigationSummarizer:
                 for index, item in enumerate(result.knowledge_sources[:10])
             ],
         }
-        with operation_scope("investigation_summary"):
-            summary = self._llm.invoke_json(
-                system_prompt=INVESTIGATION_SUMMARY_PROMPT,
-                payload=payload,
-                output_model=InvestigationSummary,
-            )
+        for attempt in range(2):
+            try:
+                with operation_scope(
+                    "investigation_summary" if attempt == 0
+                    else "investigation_summary_correction"
+                ):
+                    summary = self._llm.invoke_json(
+                        system_prompt=(
+                            INVESTIGATION_SUMMARY_PROMPT
+                            if attempt == 0 else
+                            INVESTIGATION_SUMMARY_PROMPT
+                            + "\nThe previous summary failed schema or citation validation. "
+                            "Return both required arrays and use only exact supplied references."
+                        ),
+                        payload=payload,
+                        output_model=InvestigationSummary,
+                    )
+                self._validate_summary(summary, result)
+                return summary
+            except InvalidBedrockResponseError:
+                if attempt:
+                    raise
+                trace_event("investigation_summary.correction_requested", level=30)
+        raise AssertionError("Unreachable summary retry state.")
+
+    @staticmethod
+    def _validate_summary(
+        summary: InvestigationSummary, result: InvestigationResult
+    ) -> None:
         if len(summary.evidence) > 3 or len(summary.knowledge) > 3:
             raise InvalidBedrockResponseError("Investigation summary exceeds the item limit.")
         if any(
@@ -71,4 +94,3 @@ class BedrockInvestigationSummarizer:
         BedrockAnalyst._validate_evidence_support(
             assessment, result.evidence, result.knowledge_sources
         )
-        return summary

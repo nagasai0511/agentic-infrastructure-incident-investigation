@@ -23,7 +23,12 @@ if [[ -e "${APP_ROOT}/.venv" && ! -d "${APP_ROOT}/.venv" && ! -L "${APP_ROOT}/.v
 fi
 
 install -d -m 0755 /home/azureuser/app "${APP_ROOT}"
+PRESERVE_DB=()
+if [[ -d "${APP_ROOT}/src/rag/db" ]]; then
+    PRESERVE_DB=(--exclude='/src/rag/db/')
+fi
 rsync -a \
+    "${PRESERVE_DB[@]}" \
     --exclude='/.git/' \
     --exclude='/.venv/' \
     --exclude='/.env' \

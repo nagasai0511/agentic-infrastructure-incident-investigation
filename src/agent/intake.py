@@ -9,7 +9,12 @@ from collections.abc import Callable, Sequence
 
 from pydantic import BaseModel, ConfigDict, ValidationError
 
-from .bedrock import BedrockLLM, InvalidBedrockResponseError
+from .bedrock import (
+    BedrockInputSizeError,
+    BedrockLLM,
+    InvalidBedrockResponseError,
+    sanitize_for_prompt,
+)
 from .prompts import INCIDENT_CLASSIFICATION_PROMPT, RESOURCE_SELECTION_PROMPT
 from .state import (
     Confidence,
@@ -27,6 +32,8 @@ from .tracing import fingerprint, operation_scope, trace_event
 _NAME = re.compile(r"^[a-z0-9](?:[-a-z0-9.]*[a-z0-9])?$")
 _LABEL = re.compile(r"^[a-z0-9](?:[-a-z0-9]*[a-z0-9])?$")
 _MAX_CANDIDATES_FOR_MODEL = 40
+_MAX_SELECTION_PAYLOAD_CHARS = 20_000
+_OVERSIZED_INVENTORY = "Resource inventory is too large for model selection."
 
 
 class ClassificationResponse(BaseModel):
@@ -206,6 +213,9 @@ class BedrockIncidentIntake:
             clarification_message=(
                 None
                 if selected is not None
+                else "Resource inventory is too large for automatic selection. "
+                "Select the affected resource."
+                if response.rationale == _OVERSIZED_INVENTORY
                 else "Live evidence does not uniquely confirm a resource. "
                 "Select the affected resource."
             ),
@@ -449,23 +459,61 @@ class BedrockIncidentIntake:
         candidates: list[ResourceCandidate],
     ) -> ResourceSelection:
         offered = candidates[:_MAX_CANDIDATES_FOR_MODEL]
+        payload = {
+            "incident_description": description,
+            "classification": classification.model_dump(mode="json"),
+            "candidate_inventory_truncated": len(candidates) > len(offered),
+            "candidates": [
+                {
+                    "candidate_id": item.candidate_id,
+                    "kind": item.resource.kind,
+                    "name": item.resource.name,
+                    "evidence": item.evidence,
+                }
+                for item in offered
+            ],
+        }
+        # Do not let prompt truncation hide candidates and imply uniqueness.
+        too_large = (
+            len(json.dumps(payload, ensure_ascii=False)) > _MAX_SELECTION_PAYLOAD_CHARS
+        )
+        if not too_large:
+            try:
+                sanitized = sanitize_for_prompt(payload)
+                safe_candidates = (
+                    sanitized.get("candidates") if isinstance(sanitized, dict) else None
+                )
+                too_large = (
+                    not isinstance(safe_candidates, list)
+                    or len(safe_candidates) != len(offered)
+                    or any(
+                        not isinstance(safe, dict)
+                        or safe.get("candidate_id") != original.candidate_id
+                        or safe.get("name") != original.resource.name
+                        or safe.get("kind") != original.resource.kind
+                        for safe, original in zip(safe_candidates, offered)
+                    )
+                )
+            except BedrockInputSizeError:
+                too_large = True
+        if too_large:
+            trace_event(
+                "intake.resource_selection_context_too_large",
+                candidate_count=len(candidates),
+                level=30,
+            )
+            return ResourceSelection(
+                selected_candidate_id=None,
+                candidate_ids=[],
+                confidence="low",
+                incident_type=classification.incident_type,
+                incident_type_confidence=classification.incident_type_confidence,
+                rationale=_OVERSIZED_INVENTORY,
+            )
         with operation_scope("resource_selection"):
             response = self._llm.invoke_json(
                 system_prompt=RESOURCE_SELECTION_PROMPT,
-                payload={
-                    "incident_description": description,
-                    "classification": classification,
-                    "candidate_inventory_truncated": len(candidates) > len(offered),
-                    "candidates": [
-                        {
-                            "candidate_id": item.candidate_id,
-                            "kind": item.resource.kind,
-                            "name": item.resource.name,
-                            "evidence": item.evidence,
-                        }
-                        for item in offered
-                    ],
-                },
+                payload=payload,
                 output_model=SelectionResponse,
             )
         if len(response.candidate_ids) != len(set(response.candidate_ids)):

@@ -9,7 +9,13 @@ if [[ ! -d "${SOURCE_ROOT}/src" || ! -d "${APP_ROOT}" ]]; then
     exit 1
 fi
 
+PRESERVE_DB=()
+if [[ -d "${APP_ROOT}/src/rag/db" ]]; then
+    PRESERVE_DB=(--exclude='/src/rag/db/')
+fi
+
 exec /usr/bin/rsync -a --delete \
+    "${PRESERVE_DB[@]}" \
     --exclude='/.git/' \
     --exclude='/.venv/' \
     --exclude='/.env' \

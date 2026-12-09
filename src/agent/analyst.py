@@ -28,11 +28,28 @@ _MAX_LOG_CHARS = 800
 _MAX_MESSAGE_CHARS = 400
 _MAX_EVIDENCE_POINTERS = 128
 _MAX_EVIDENCE_POINTER_DEPTH = 8
+_MAX_POINTER_SUGGESTIONS = 5
+_STRUCTURAL_POINTER = re.compile(r"(?:/[A-Za-z0-9_.~-]{1,63}){1,8}")
+_INVALID_POINTER_GAP = (
+    "Some Bedrock findings cited evidence fields that are not present in the "
+    "collected evidence and were omitted after one correction attempt."
+)
+_ASSESSMENT_SECTIONS = (
+    "confirmed_facts",
+    "probable_causes",
+    "assumptions",
+    "recommendations",
+    "contradictions",
+)
 LOGGER = logging.getLogger(__name__)
 
 
 class _InvalidEvidencePointerError(InvalidBedrockResponseError):
     """The assessment cited a JSON pointer absent from the supplied evidence."""
+
+
+class _InvalidKnowledgeReferenceError(InvalidBedrockResponseError):
+    """The assessment cited knowledge outside the supplied context."""
 
 
 class _UnsupportedDiagnosticClaimError(InvalidBedrockResponseError):
@@ -221,6 +238,7 @@ class BedrockAnalyst:
             _InsufficientContradictionEvidenceError,
             _UnsupportedContradictionEvidenceError,
             _UnsupportedRecommendationEvidenceError,
+            _InvalidKnowledgeReferenceError,
         ) as exc:
             if isinstance(
                 exc,
@@ -248,12 +266,36 @@ class BedrockAnalyst:
                     "evidence. Cite the field that explicitly shows the diagnostic "
                     "reason; a restart count alone does not establish CrashLoopBackOff."
                 )
+                if any(
+                    re.search(r"\boom[\s-]?killed\b", finding.statement, re.IGNORECASE)
+                    for finding in assessment.confirmed_facts + assessment.probable_causes
+                ):
+                    correction_guidance += (
+                        " For an OOMKilled claim, cite the exact valid pointer whose "
+                        "value is the termination reason OOMKilled, such as the "
+                        "last_termination_state/terminated/reason or "
+                        "state/terminated/reason pointer shown in "
+                        "valid_evidence_pointers. An exit code, restart count, or "
+                        "memory limit alone does not establish OOMKilled. Do not "
+                        "claim that a configured memory limit was insufficient unless "
+                        "the supplied evidence directly supports that conclusion."
+                    )
+            elif isinstance(exc, _InvalidKnowledgeReferenceError):
+                correction_guidance = (
+                    "Knowledge references are zero-based indexes into the supplied "
+                    "knowledge_sources list. Remove any finding whose citation cannot "
+                    "be supported by a supplied source."
+                )
             else:
                 correction_guidance = (
                     "Use only keys and list indexes present in "
                     "valid_evidence_pointers for that record; do not guess paths. "
                     "correction_context.invalid_evidence_references identifies "
-                    "the section, item, and reference indexes needing correction."
+                    "the section, item, and reference indexes needing correction. "
+                    "Its suggested_pointers list existing pointers from the same "
+                    "record that contain the cited path segments; use one only "
+                    "if that field directly shows the stated value. Do not repeat "
+                    "a rejected pointer."
                 )
             correction_prompt = (
                 ANALYSIS_PROMPT
@@ -305,15 +347,9 @@ class BedrockAnalyst:
     def _invalid_evidence_references(
         assessment: Assessment,
         evidence: list[Any],
-    ) -> list[dict[str, str | int]]:
-        invalid: list[dict[str, str | int]] = []
-        for section in (
-            "confirmed_facts",
-            "probable_causes",
-            "assumptions",
-            "recommendations",
-            "contradictions",
-        ):
+    ) -> list[dict[str, Any]]:
+        invalid: list[dict[str, Any]] = []
+        for section in _ASSESSMENT_SECTIONS:
             for item_index, item in enumerate(getattr(assessment, section)):
                 for reference_index, ref in enumerate(item.evidence_refs):
                     if (
@@ -326,6 +362,7 @@ class BedrockAnalyst:
                             evidence[ref.evidence_index].evidence, ref.json_pointer
                         )
                     except _InvalidEvidencePointerError:
+                        record = evidence[ref.evidence_index]
                         invalid.append(
                             {
                                 "section": section,
@@ -333,9 +370,45 @@ class BedrockAnalyst:
                                 "reference_index": reference_index,
                                 "evidence_index": ref.evidence_index,
                                 "json_pointer": ref.json_pointer,
+                                "suggested_pointers": (
+                                    BedrockAnalyst._suggest_pointers(
+                                        ref.json_pointer,
+                                        BedrockAnalyst._json_pointer_paths(
+                                            record.evidence
+                                        ),
+                                    )
+                                    if record.status == "success"
+                                    else []
+                                ),
                             }
                         )
         return invalid
+
+    @staticmethod
+    def _suggest_pointers(pointer: str, valid_pointers: list[str]) -> list[str]:
+        """Return existing pointers that share the cited leaf and path segments.
+
+        Suggestions are correction hints only; the corrected citation is still
+        validated, and nothing is substituted on the model's behalf.
+        """
+        tokens = [token for token in pointer.split("/") if token]
+        if not tokens:
+            return []
+        same_leaf = [
+            candidate
+            for candidate in valid_pointers
+            if candidate != pointer and candidate.rsplit("/", 1)[-1] == tokens[-1]
+        ]
+
+        def contains_in_order(candidate: str) -> bool:
+            remaining = iter(candidate[1:].split("/"))
+            return all(token in remaining for token in tokens)
+
+        ordered = [candidate for candidate in same_leaf if contains_in_order(candidate)]
+        return sorted(
+            ordered or same_leaf,
+            key=lambda candidate: candidate.count("/"),
+        )[:_MAX_POINTER_SUGGESTIONS]
 
     def _correct_schema_invalid_assessment(
         self,
@@ -560,33 +633,178 @@ class BedrockAnalyst:
                 assessment = BedrockAnalyst._omit_unsupported_recommendations(
                     assessment
                 )
-            except _InvalidEvidencePointerError as exc:
-                raise InvalidBedrockResponseError(
-                    "Bedrock assessment JSON pointer remained invalid after one "
-                    "correction attempt."
-                ) from exc
+            except _InvalidEvidencePointerError:
+                assessment = BedrockAnalyst._omit_invalid_pointer_items(
+                    assessment,
+                    evidence,
+                )
+            except _InvalidKnowledgeReferenceError:
+                assessment = BedrockAnalyst._omit_invalid_knowledge_items(
+                    assessment,
+                    len(knowledge),
+                )
+
+    @staticmethod
+    def _omit_invalid_knowledge_items(
+        assessment: Assessment, knowledge_count: int
+    ) -> Assessment:
+        sections = ("confirmed_facts", "probable_causes", "assumptions", "recommendations")
+        updates: dict[str, Any] = {
+            section: [
+                item for item in getattr(assessment, section)
+                if all(0 <= index < knowledge_count for index in item.knowledge_refs)
+            ]
+            for section in sections
+        }
+        omitted = sum(
+            len(getattr(assessment, section)) - len(updates[section])
+            for section in sections
+        )
+        if not omitted:
+            raise InvalidBedrockResponseError(
+                "Bedrock assessment knowledge reference remained invalid after correction."
+            )
+        trace_event(
+            "assessment.invalid_knowledge_items_omitted",
+            level=logging.WARNING,
+            omitted_count=omitted,
+        )
+        LOGGER.warning(
+            "Bedrock analyst omitted %d assessment item(s) citing unavailable knowledge.",
+            omitted,
+        )
+        return assessment.model_copy(update={
+            **updates,
+            "missing_information": list(dict.fromkeys([
+                *assessment.missing_information,
+                "Some findings cited unavailable knowledge and were omitted after correction.",
+            ])),
+            "confidence": (
+                "insufficient" if not updates["probable_causes"]
+                else "medium" if assessment.confidence == "high"
+                else assessment.confidence
+            ),
+        })
+
+    @staticmethod
+    def _omit_invalid_pointer_items(
+        assessment: Assessment,
+        evidence: list[Any],
+    ) -> Assessment:
+        """Drop every item that still cites a missing evidence field.
+
+        The whole item is removed, rather than only its bad citation, so no
+        statement remains whose stated value lost its supporting reference.
+        """
+        invalid = BedrockAnalyst._invalid_evidence_references(assessment, evidence)
+        invalid_items = {(entry["section"], entry["item_index"]) for entry in invalid}
+        if not invalid_items:
+            raise InvalidBedrockResponseError(
+                "Bedrock assessment JSON pointer remained invalid after one "
+                "correction attempt."
+            )
+        updates: dict[str, Any] = {
+            section: [
+                item
+                for item_index, item in enumerate(getattr(assessment, section))
+                if (section, item_index) not in invalid_items
+            ]
+            for section in _ASSESSMENT_SECTIONS
+        }
+        trace_event(
+            "assessment.invalid_pointer_items_omitted",
+            level=logging.WARNING,
+            omitted_items=[
+                {
+                    "section": entry["section"],
+                    "item_index": entry["item_index"],
+                    "evidence_index": entry["evidence_index"],
+                    "json_pointer": (
+                        entry["json_pointer"]
+                        if _STRUCTURAL_POINTER.fullmatch(entry["json_pointer"])
+                        else "[REDACTED]"
+                    ),
+                }
+                for entry in invalid
+            ],
+        )
+        LOGGER.warning(
+            "Bedrock analyst omitted %d assessment item(s) citing invalid "
+            "evidence pointers after correction.",
+            len(invalid_items),
+        )
+        if not updates["probable_causes"]:
+            confidence = "insufficient"
+        elif assessment.confidence == "high":
+            confidence = "medium"
+        else:
+            confidence = assessment.confidence
+        return assessment.model_copy(
+            update={
+                **updates,
+                "missing_information": list(
+                    dict.fromkeys(
+                        [*assessment.missing_information, _INVALID_POINTER_GAP]
+                    )
+                ),
+                "confidence": confidence,
+            }
+        )
 
     @staticmethod
     def _omit_unsupported_diagnostic_findings(
         assessment: Assessment,
         evidence: list[Any],
     ) -> Assessment:
-        """Return an insufficient assessment if the correction repeats a diagnosis."""
-        del evidence  # The validator already established that at least one claim failed.
-        missing = [
-            "Bedrock's diagnostic claim could not be validated against successful "
-            "live evidence after one correction attempt.",
-            "Verify the relevant pod or deployment condition before assigning a cause.",
-        ]
+        """Omit only findings whose diagnostic claims remain unsupported."""
+        invalid_items = BedrockAnalyst._unsupported_diagnostic_items(
+            assessment,
+            evidence,
+        )
+        if not invalid_items:
+            raise InvalidBedrockResponseError(
+                "Bedrock diagnostic claim remained unsupported after correction."
+            )
+        updates = {
+            section: [
+                finding
+                for item_index, finding in enumerate(getattr(assessment, section))
+                if (section, item_index) not in invalid_items
+            ]
+            for section in ("confirmed_facts", "probable_causes")
+        }
+        trace_event(
+            "assessment.unsupported_diagnostic_items_omitted",
+            level=logging.WARNING,
+            omitted_items=[
+                {"section": section, "item_index": item_index}
+                for section, item_index in sorted(invalid_items)
+            ],
+        )
+        missing = (
+            "One or more diagnostic findings could not be validated against the "
+            "successful live evidence after one correction attempt and were omitted."
+        )
+        confidence = (
+            "insufficient"
+            if not updates["probable_causes"]
+            else "medium"
+            if assessment.confidence == "high"
+            else assessment.confidence
+        )
+        recommendations = (
+            []
+            if not updates["probable_causes"]
+            else assessment.recommendations
+        )
         return assessment.model_copy(
             update={
-                "confirmed_facts": [],
-                "probable_causes": [],
-                "recommendations": [],
-                "missing_information": list(dict.fromkeys(
-                    [*assessment.missing_information, *missing]
-                )),
-                "confidence": "insufficient",
+                **updates,
+                "recommendations": recommendations,
+                "missing_information": list(
+                    dict.fromkeys([*assessment.missing_information, missing])
+                ),
+                "confidence": confidence,
             }
         )
 
@@ -657,7 +875,9 @@ class BedrockAnalyst:
             "retrieved knowledge; no recommendations were returned."
         )
         confidence = (
-            "low" if assessment.confidence in {"high", "medium"} else assessment.confidence
+            "low"
+            if assessment.confidence in {"high", "medium"}
+            else assessment.confidence
         )
         return assessment.model_copy(
             update={
@@ -822,7 +1042,7 @@ class BedrockAnalyst:
                     )
             for index in finding.knowledge_refs:
                 if not 0 <= index < len(knowledge):
-                    raise InvalidBedrockResponseError(
+                    raise _InvalidKnowledgeReferenceError(
                         "Bedrock assessment contains an out-of-range knowledge reference."
                     )
         for recommendation in assessment.recommendations:
@@ -849,7 +1069,7 @@ class BedrockAnalyst:
                     )
             for index in recommendation.knowledge_refs:
                 if not 0 <= index < len(knowledge):
-                    raise _UnsupportedRecommendationEvidenceError(
+                    raise _InvalidKnowledgeReferenceError(
                         "Bedrock recommendation cited missing knowledge."
                     )
         for contradiction in assessment.contradictions:
@@ -881,25 +1101,51 @@ class BedrockAnalyst:
                 raise InvalidBedrockResponseError(
                     "Bedrock facts and probable causes require live evidence citations."
                 )
-            referenced_evidence = []
             for ref in finding.evidence_refs:
                 item = evidence[ref.evidence_index]
                 if item.status != "success":
                     raise InvalidBedrockResponseError(
                         "Bedrock facts and probable causes must cite successful live evidence."
                     )
-                value: Any = item.evidence
                 if ref.json_pointer:
-                    value = BedrockAnalyst._resolve_pointer(value, ref.json_pointer)
-                referenced_evidence.append(
-                    json.dumps(value, ensure_ascii=False, sort_keys=True)
-                )
-            cited_text = " ".join(referenced_evidence)
-            for claim, support in _DIAGNOSTIC_MARKERS + _SPECIFIC_CAUSAL_CLAIMS:
-                if claim.search(finding.statement) and not support.search(cited_text):
-                    raise _UnsupportedDiagnosticClaimError(
-                        "Bedrock made a diagnostic claim not supported by its cited evidence."
+                    BedrockAnalyst._resolve_pointer(
+                        item.evidence,
+                        ref.json_pointer,
                     )
+        if BedrockAnalyst._unsupported_diagnostic_items(assessment, evidence):
+            raise _UnsupportedDiagnosticClaimError(
+                "Bedrock made a diagnostic claim not supported by its cited evidence."
+            )
+
+    @staticmethod
+    def _unsupported_diagnostic_items(
+        assessment: Assessment,
+        evidence: list[Any],
+    ) -> set[tuple[str, int]]:
+        unsupported: set[tuple[str, int]] = set()
+        for section in ("confirmed_facts", "probable_causes"):
+            for item_index, finding in enumerate(getattr(assessment, section)):
+                cited_values = []
+                for ref in finding.evidence_refs:
+                    value: Any = evidence[ref.evidence_index].evidence
+                    if ref.json_pointer:
+                        value = BedrockAnalyst._resolve_pointer(
+                            value,
+                            ref.json_pointer,
+                        )
+                    cited_values.append(
+                        json.dumps(value, ensure_ascii=False, sort_keys=True)
+                    )
+                cited_text = " ".join(cited_values)
+                if any(
+                    claim.search(finding.statement)
+                    and not support.search(cited_text)
+                    for claim, support in (
+                        _DIAGNOSTIC_MARKERS + _SPECIFIC_CAUSAL_CLAIMS
+                    )
+                ):
+                    unsupported.add((section, item_index))
+        return unsupported
 
     @staticmethod
     def _resolve_pointer(value: Any, pointer: str) -> Any:

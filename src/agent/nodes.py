@@ -210,14 +210,34 @@ def analyze(state: InvestigationState, analyst: Analyst) -> dict:
                 f"{response.resource.kind} {response.resource.name}."
             )
     missing = list(dict.fromkeys(missing))
-    confidence = assessment.confidence
+    model_confidence = assessment.confidence
+    confidence = model_confidence
+    confidence_adjustment = "none"
+    failed_evidence = any(
+        response.status == "error" for response in latest.values()
+    )
     if (
         not assessment.probable_causes
         or not any(item.status == "success" for item in state["evidence"])
     ):
         confidence = "insufficient"
-    elif (missing or assessment.contradictions) and confidence in {"high", "medium"}:
+        confidence_adjustment = "no_supported_cause_or_live_evidence"
+    elif (
+        assessment.contradictions
+        or failed_evidence
+        or state["retrieval_error"] is not None
+    ) and confidence in {"high", "medium"}:
         confidence = "low"
+        confidence_adjustment = (
+            "contradictions"
+            if assessment.contradictions
+            else "failed_evidence"
+            if failed_evidence
+            else "retrieval_failure"
+        )
+    elif missing and confidence == "high":
+        confidence = "medium"
+        confidence_adjustment = "missing_information"
     trace_event(
         "investigation.assessment_completed",
         iteration=state["iterations"],
@@ -226,7 +246,9 @@ def analyze(state: InvestigationState, analyst: Analyst) -> dict:
         recommendation_count=len(assessment.recommendations),
         missing_information_count=len(missing),
         contradiction_count=len(assessment.contradictions),
+        model_confidence=model_confidence,
         confidence=confidence,
+        confidence_adjustment=confidence_adjustment,
     )
     return {
         "assessment": assessment.model_copy(

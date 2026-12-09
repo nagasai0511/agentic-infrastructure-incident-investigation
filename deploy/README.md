@@ -8,8 +8,10 @@ The application `.env` is copied on first install with owner-only permissions;
 later deployments preserve the app copy and its settings.
 Before each service start, systemd synchronizes the latest checkout files into
 the app directory; the checkout is authoritative, and files removed from the
-checkout are removed from the app copy. The sync preserves the app's `.env`
-and private virtual environment.
+checkout are removed from the app copy. The sync preserves the app's `.env`,
+private virtual environment, and existing `src/rag/db` knowledge database. If
+the app database does not exist, the checkout's database is copied on first sync.
+Subsequent knowledge-base updates must be applied to the deployed database.
 
 Install or refresh the service from the project checkout:
 
