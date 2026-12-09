@@ -9,7 +9,8 @@ requests and coordinate incident investigation.
 
 | Component | Responsibility |
 |---|---|
-| Streamlit UI | Accept a single natural-language infrastructure request and render results |
+| Streamlit UI | Accept an incident description or Jira issue key and render results |
+| Jira Cloud Integration | Read a SUP issue and bounded plain-text attachments using fixed GET-only requests |
 | Intent Classifier | Return a validated Bedrock intent and bounded filters |
 | LangGraph Orchestrator | Route operational visibility or incident investigation |
 | Kubernetes Tool Layer | Retrieve namespace-scoped evidence and optional read-only node inventory |
@@ -19,11 +20,17 @@ requests and coordinate incident investigation.
 
 ## 3. Interaction Flow
 
-1. Streamlit passes the description to the central LangGraph.
-2. The Bedrock intent classifier validates the requested workflow and scope.
-3. Operational intents collect bounded list evidence and generate a
+1. Streamlit accepts either a direct description or a Jira `SUP` issue key.
+   Jira intake uses the configured Atlassian Cloud site and fetches the issue
+   summary, description, and approved text attachments through fixed GET-only
+   requests. Jira content remains untrusted incident context and is not added
+   to Kubernetes evidence or RAG knowledge.
+2. Streamlit passes the direct or Jira-enriched description to the central
+   LangGraph.
+3. The Bedrock intent classifier validates the requested workflow and scope.
+4. Operational intents collect bounded list evidence and generate a
    deterministic status summary without invoking RAG or incident analysis.
-4. Incident intent verifies an unambiguous explicitly named pod or deployment.
+5. Incident intent verifies an unambiguous explicitly named pod or deployment.
    If no target is named or its name hint is not found, discovery matches the
    reported symptoms against live resource summaries, scoped to the inferred
    resource kind and ranked by evidence plus name/label similarity. A confident,
@@ -31,13 +38,13 @@ requests and coordinate incident investigation.
    matches, show only the top five ranked candidates; evaluate ambiguity across
    the full match set before limiting the choices. Identifying a target does
    not confirm the reported root cause.
-5. After resource verification, the existing Bedrock-backed planner selects
+6. After resource verification, the existing Bedrock-backed planner selects
    registered read tools.
-6. Tool responses are validated against the evidence contract.
-7. RAG retrieves relevant troubleshooting knowledge for the incident branch.
-8. The Bedrock analyst correlates live evidence with retrieved knowledge.
-9. The investigation result is generated and requires engineer review.
-10. Unknown intent returns a clarification question without accessing cluster
+7. Tool responses are validated against the evidence contract.
+8. RAG retrieves relevant troubleshooting knowledge for the incident branch.
+9. The Bedrock analyst correlates live evidence with retrieved knowledge.
+10. The investigation result is generated and requires engineer review.
+11. Unknown intent returns a clarification question without accessing cluster
     resources.
 
 For completed incident investigations, the assistant graph also requests a
@@ -69,6 +76,10 @@ All tools must return the common evidence response structure.
   actions. Node reads require the separate minimal read-only ClusterRole.
 - Namespaced status and event reads remain restricted to `online-boutique`.
 - Node capacity/allocatable data is not actual resource utilization.
+- Jira access is configured for a dedicated account with view-only project
+  permissions. The integration exposes no write operations and accepts only
+  `SUP-<number>` issue keys. Attachment downloads are limited to five approved
+  text files, at most 1 MiB per file and 5 MiB total.
 
 ## 6. Integration Principle
 

@@ -24,6 +24,13 @@ Edit the deployed settings in
 restart the service. The installer deliberately does not overwrite that file
 after its initial copy.
 
+For Jira issue intake, add `JIRA_BASE_URL`, `JIRA_EMAIL`, and
+`JIRA_API_TOKEN` to that protected `.env` file. Use a dedicated Atlassian
+account with view-only access to the `SUP` project and attachments; Jira
+permissions are determined by the account, not by the API token alone. Never
+put the token in source control or chat. See
+`src/integrations/README.md` for the supported intake and attachment limits.
+
 The `agentic-investigator.service` systemd unit starts Streamlit at boot,
 restarts it after failures, configures up to five AWS SDK attempts for Bedrock
 requests, and binds to port 8501 on all interfaces. Manage it with:
