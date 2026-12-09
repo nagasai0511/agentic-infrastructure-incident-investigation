@@ -39,6 +39,16 @@ in `.env.example`. Configure Kubernetes access with the existing
 `src/tools/kubernetes/README.md`. The UI is restricted by the backend to the
 `online-boutique` namespace.
 
+The request form also supports a Jira Service Management issue-key mode for
+Atlassian Cloud `SUP` issues. To use it, configure `JIRA_BASE_URL`,
+`JIRA_EMAIL`, and `JIRA_API_TOKEN` in the protected `.env` file. The Jira
+account must have view-only access to the project and issue attachments. The
+application makes read-only GET requests and never updates Jira issues. Only
+plain-text `.txt`, `.log`, `.md`, `.csv`, `.json`, `.yaml`, and `.yml`
+attachments are analyzed; limits are five files, 1 MiB per file, and 5 MiB
+total. See [src/integrations/README.md](src/integrations/README.md) for
+configuration and security details.
+
 From the repository root, install the existing module dependencies and the UI
 dependency, then build the local Chroma index once:
 
@@ -137,7 +147,7 @@ investigation** should look like a blue action button within that form.
 Run the UI and backend tests without live AWS or Kubernetes calls:
 
 ```bash
-LANGSMITH_TRACING=false python -m pytest -q src/ui/tests src/agent/tests src/rag/tests src/tools/kubernetes/tests
+LANGSMITH_TRACING=false python -m pytest -q src/ui/tests src/agent/tests src/rag/tests src/tools/kubernetes/tests src/integrations/tests
 ```
 
 The first BGE model initialization may download model files when an incident

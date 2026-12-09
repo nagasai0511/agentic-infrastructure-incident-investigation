@@ -52,6 +52,11 @@ from src.agent.tracing import (
     fingerprint,
     trace_event,
 )
+from src.integrations.jira_client import (
+    JiraCloudClient,
+    JiraConfigurationError,
+    JiraRequestError,
+)
 from src.rag.agent_adapter import make_retriever
 from src.rag.embeddings import BGEEmbedder
 from src.rag.store import ChromaStore
@@ -86,6 +91,11 @@ _REQUEST_STATE_KEYS = (
     "clarification_original_request",
     "clarification_request",
     "clarification_round",
+)
+_JIRA_STATE_KEYS = (
+    "request_signature",
+    "jira_issue_context",
+    "jira_prompt_context",
 )
 _MAX_RECENT_ACTIVITY = 5
 _NO_REFERENCES = "No references supplied."
@@ -123,6 +133,11 @@ class InvestigationRuntime:
 def _get_rag_retriever():
     store = ChromaStore(RAG_DATABASE, BGEEmbedder())
     return make_retriever(store)
+
+
+@st.cache_resource(show_spinner=False)
+def _get_jira_client() -> JiraCloudClient:
+    return JiraCloudClient.from_environment()
 
 
 def _lazy_rag_retriever(state):
@@ -848,9 +863,15 @@ def _record_activity(response: AssistantResponse) -> None:
 
 
 def _start_new_investigation() -> None:
-    for key in (*_REQUEST_STATE_KEYS, "last_request_trace_id", "investigation_status"):
+    for key in (
+        *_REQUEST_STATE_KEYS,
+        *_JIRA_STATE_KEYS,
+        "last_request_trace_id",
+        "investigation_status",
+    ):
         st.session_state.pop(key, None)
     st.session_state["incident_description_input"] = ""
+    st.session_state["jira_issue_key_input"] = ""
 
 
 def _render_connection_status() -> None:
@@ -951,6 +972,13 @@ def render_sidebar(
 
 
 def _friendly_error(error: Exception) -> str:
+    if isinstance(error, JiraConfigurationError):
+        return (
+            "Jira access is not configured. Set JIRA_BASE_URL, JIRA_EMAIL, and "
+            "JIRA_API_TOKEN in the protected application environment."
+        )
+    if isinstance(error, JiraRequestError):
+        return str(error)
     if isinstance(error, KubernetesConfigurationError):
         return "Kubernetes access is unavailable. Check the read-only kubeconfig and cluster connectivity."
     if isinstance(error, KubernetesDiscoveryError):
@@ -1348,6 +1376,27 @@ def _render_header() -> None:
         )
 
 
+def _render_jira_issue_context() -> None:
+    context = st.session_state.get("jira_issue_context")
+    if not isinstance(context, dict):
+        return
+    with st.expander("Jira issue context", expanded=False):
+        st.caption(f"Issue: {context.get('issue_key', 'Unknown')}")
+        st.text("Summary")
+        st.text(context.get("summary") or "(No summary provided.)")
+        st.text("Description")
+        st.text(context.get("description") or "(No description provided.)")
+        attachments = context.get("attachments", [])
+        if attachments:
+            st.text("Text attachments")
+            for attachment in attachments:
+                if isinstance(attachment, dict):
+                    st.text(
+                        f"{attachment.get('status', 'Skipped')}: "
+                        f"{attachment.get('filename', 'unnamed attachment')}"
+                    )
+
+
 def _render_main_content(
     runtime_factory: Callable[[], InvestigationRuntime] | None,
 ) -> None:
@@ -1355,19 +1404,33 @@ def _render_main_content(
     connection_slot = st.empty()
     _render_header()
 
+    input_mode = st.radio(
+        "Request source",
+        ("Incident description", "Jira issue key"),
+        horizontal=True,
+        key="request_input_mode",
+    )
     with st.form("incident_form"):
         input_column, submit_column = st.columns([5, 1], vertical_alignment="center")
         with input_column:
-            description = st.text_area(
-                "Incident / Operations Description",
-                key="incident_description_input",
-                label_visibility="collapsed",
-                height=90,
-                placeholder=(
-                    "Show all pods that are not running, or describe an incident "
-                    "you want investigated."
-                ),
-            )
+            if input_mode == "Incident description":
+                description = st.text_area(
+                    "Incident / Operations Description",
+                    key="incident_description_input",
+                    label_visibility="collapsed",
+                    height=90,
+                    placeholder=(
+                        "Show all pods that are not running, or describe an incident "
+                        "you want investigated."
+                    ),
+                )
+            else:
+                description = st.text_input(
+                    "Jira Service Management issue key",
+                    key="jira_issue_key_input",
+                    label_visibility="collapsed",
+                    placeholder="SUP-1",
+                )
         with submit_column:
             submitted = st.form_submit_button(
                 "Submit",
@@ -1376,21 +1439,31 @@ def _render_main_content(
             )
 
     if submitted:
+        request_value = description.strip()
         request_id, trace_token = begin_request_trace(
             "streamlit_submit",
-            description.strip(),
+            request_value,
         )
         st.session_state["last_request_trace_id"] = request_id
-        if not description.strip():
+        if not request_value:
+            failure_detail = (
+                "The submitted Jira issue key was empty."
+                if input_mode == "Jira issue key"
+                else "The submitted incident description was empty."
+            )
             trace_event(
                 "application.request_failed",
                 level=40,
                 entrypoint="streamlit_submit",
                 failure_type="InputValidationError",
-                failure_detail="The submitted incident description was empty.",
+                failure_detail=failure_detail,
             )
             end_request_trace(trace_token)
-            st.error("Enter an infrastructure operations description.")
+            st.error(
+                "Enter a Jira issue key such as SUP-1."
+                if input_mode == "Jira issue key"
+                else "Enter an infrastructure operations description."
+            )
         else:
             try:
                 with st.status(
@@ -1398,6 +1471,15 @@ def _render_main_content(
                     state="running",
                     expanded=True,
                 ) as status:
+                    request_signature = f"{input_mode}:{request_value}"
+                    same_request = (
+                        st.session_state.get("request_signature")
+                        == request_signature
+                    )
+                    if not same_request:
+                        for key in (*_REQUEST_STATE_KEYS, *_JIRA_STATE_KEYS):
+                            st.session_state.pop(key, None)
+
                     cached_value = st.session_state.get("assistant_response")
                     has_cached_result = bool(
                         st.session_state.get("latest_investigation")
@@ -1409,7 +1491,7 @@ def _render_main_content(
                     )
                     if (
                         cached_value
-                        and cached_value.get("description") == description.strip()
+                        and same_request
                         and has_cached_result
                     ):
                         response = AssistantResponse.model_validate(cached_value)
@@ -1419,11 +1501,32 @@ def _render_main_content(
                             expanded=False,
                         )
                     else:
+                        if input_mode == "Jira issue key":
+                            investigation_description = st.session_state.get(
+                                "jira_prompt_context"
+                            )
+                            if not isinstance(investigation_description, str):
+                                jira_issue = _get_jira_client().get_issue(request_value)
+                                investigation_description = (
+                                    jira_issue.to_investigation_description()
+                                )
+                                st.session_state["jira_issue_context"] = (
+                                    jira_issue.to_display_data()
+                                )
+                                st.session_state["jira_prompt_context"] = (
+                                    investigation_description
+                                )
+                            st.session_state["request_signature"] = request_signature
+                        else:
+                            investigation_description = request_value
+                            st.session_state["request_signature"] = request_signature
+
                         runtime = (runtime_factory or get_runtime)()
                         preparation = _stored_preparation()
                         if (
                             preparation is None
-                            or preparation.incident_description != description.strip()
+                            or preparation.incident_description
+                            != investigation_description
                         ):
                             for key in _REQUEST_STATE_KEYS:
                                 st.session_state.pop(key, None)
@@ -1448,7 +1551,7 @@ def _render_main_content(
                         st.session_state["investigation_status"] = "routing"
                         response = run_assistant(
                             runtime.assistant_graph,
-                            description=description.strip(),
+                            description=investigation_description,
                             preparation=preparation,
                             selected_resource=selected_resource,
                             intent_classification=intent_classification,
@@ -1511,6 +1614,7 @@ def _render_main_content(
             finally:
                 end_request_trace(trace_token)
 
+    _render_jira_issue_context()
     _render_resource_clarification(runtime_factory or get_runtime)
     _render_intent_clarification(runtime_factory or get_runtime)
 

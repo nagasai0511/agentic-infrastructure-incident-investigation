@@ -26,6 +26,8 @@ temp/
 tests/
 !src/agent/tests/
 !src/agent/tests/*.py
+!src/integrations/tests/
+!src/integrations/tests/*.py
 !src/tools/kubernetes/tests/
 !src/ui/tests/
 !src/ui/tests/*.py
