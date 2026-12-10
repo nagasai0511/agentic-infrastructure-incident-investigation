@@ -18,7 +18,7 @@ def _wheel_svg(css_class: str) -> str:
         f'<svg class="{css_class}" viewBox="0 0 100 100" role="img" '
         'aria-label="Kubernetes incident investigator logo" '
         'xmlns="http://www.w3.org/2000/svg">'
-        f'<polygon points="{_HEPTAGON}" fill="#326ce5" stroke="#5b8cff" '
+        f'<polygon points="{_HEPTAGON}" fill="#0070F8" stroke="#00DBE4" '
         'stroke-width="3" stroke-linejoin="round"/>'
         '<circle cx="50" cy="50" r="24" fill="none" stroke="#ffffff" '
         'stroke-width="5"/>'
@@ -51,12 +51,12 @@ HEADER_ICON_HTML = (
     '<svg class="header-icon" viewBox="0 0 100 110" role="img" '
     'aria-label="Incident investigation" xmlns="http://www.w3.org/2000/svg">'
     '<defs><linearGradient id="shield" x1="0" y1="0" x2="0" y2="1">'
-    '<stop offset="0" stop-color="#3b82f6"/><stop offset="1" stop-color="#1d3fae"/>'
+    '<stop offset="0" stop-color="#0070F8"/><stop offset="1" stop-color="#7764FC"/>'
     "</linearGradient></defs>"
     '<path d="M50 4L90 18V52C90 78 72 96 50 106C28 96 10 78 10 52V18Z" '
-    'fill="url(#shield)" stroke="#7aa2ff" stroke-width="3" '
+    'fill="url(#shield)" stroke="#B1B9BE" stroke-width="3" '
     'stroke-linejoin="round"/>'
-    '<circle cx="46" cy="48" r="17" fill="#0b1b4a" stroke="#ffffff" '
+    '<circle cx="46" cy="48" r="17" fill="#292D3A" stroke="#ffffff" '
     'stroke-width="6"/>'
     '<path d="M59 61L74 76" stroke="#ffffff" stroke-width="8" '
     'stroke-linecap="round"/>'
@@ -68,16 +68,20 @@ CONNECTION_ICON_HTML = _wheel_svg("status-logo")
 DASHBOARD_CSS = """
 <style>
 :root {
-    --bg: #070b17;
-    --sidebar-bg: #0b1020;
-    --card-bg: #0e1527;
-    --card-border: #1c2740;
-    --text: #e8edf7;
-    --muted: #8f9bb3;
-    --blue: #2563ff;
-    --green: #22c55e;
-    --amber: #f59e0b;
-    --red: #ef4444;
+    --bg: #292D3A;
+    --sidebar-bg: #535C66;
+    --card-bg: #353A46;
+    --card-border: #535C66;
+    --text: #B1B9BE;
+    --sidebar-text: #FFFFFF;
+    --muted: rgba(177, 185, 190, 0.72);
+    --blue: #0070F8;
+    --green: #01A982;
+    --purple: #7764FC;
+    --cyan: #00DBE4;
+    --error: #873492;
+    --pink: #CC54A4;
+    --warning: #CC54A4;
 }
 .stApp { background: var(--bg); color: var(--text); }
 header[data-testid="stHeader"] { background: transparent; }
@@ -90,15 +94,15 @@ header[data-testid="stHeader"] { background: transparent; }
 /* Sidebar */
 section[data-testid="stSidebar"] {
     background: var(--sidebar-bg);
-    border-right: 1px solid var(--card-border);
+    border-right: 2px solid var(--purple);
 }
 section[data-testid="stSidebar"][data-collapsed="false"] {
     width: 250px !important;
     min-width: 250px !important;
 }
 section[data-testid="stSidebar"] code {
-    background: #17203a;
-    color: #c7d2ee;
+    background: var(--bg);
+    color: var(--text);
     font-size: 0.75rem;
     word-break: break-all;
 }
@@ -115,7 +119,7 @@ section[data-testid="stSidebar"] code {
     border-radius: 8px;
     justify-content: flex-start;
 }
-.st-key-new_investigation button:hover { background: #3b74ff; }
+.st-key-new_investigation button:hover { background: var(--purple); }
 .sidebar-heading {
     display: flex;
     align-items: center;
@@ -123,7 +127,7 @@ section[data-testid="stSidebar"] code {
     font-weight: 600;
     margin: 1.6rem 0 0.5rem 0;
 }
-.sidebar-clock { width: 18px; height: 18px; color: #a7b6dc; }
+.sidebar-clock { width: 18px; height: 18px; color: var(--cyan); }
 .activity-item {
     display: flex;
     align-items: center;
@@ -131,10 +135,11 @@ section[data-testid="stSidebar"] code {
     padding: 0.65rem 0.8rem;
     margin-bottom: 0.4rem;
     border-radius: 8px;
-    background: #17203a;
+    background: rgba(41, 45, 58, 0.55);
 }
 .activity-label { font-weight: 600; font-size: 0.92rem; }
 .activity-time { color: var(--muted); font-size: 0.78rem; }
+section[data-testid="stSidebar"] .activity-time { color: var(--sidebar-text); }
 .dot {
     width: 10px;
     height: 10px;
@@ -143,10 +148,10 @@ section[data-testid="stSidebar"] code {
     display: inline-block;
     background: var(--muted);
 }
-.dot-incident { background: var(--red); }
-.dot-operational { background: #3b82f6; }
+.dot-incident { background: var(--pink); }
+.dot-operational { background: var(--cyan); }
 .dot-connected { background: var(--green); }
-.dot-unavailable { background: var(--red); }
+.dot-unavailable { background: var(--error); }
 .dot-unknown { background: var(--muted); }
 .evidence-ratio {
     --tone: var(--muted);
@@ -170,9 +175,9 @@ section[data-testid="stSidebar"] code {
     font-size: 0.8rem;
 }
 .evidence-ratio-all { --tone: var(--green); }
-.evidence-ratio-partial { --tone: var(--amber); }
+.evidence-ratio-partial { --tone: var(--warning); }
 .evidence-ratio-partial::before { content: "!"; }
-.evidence-ratio-none { --tone: var(--red); }
+.evidence-ratio-none { --tone: var(--error); }
 .evidence-ratio-none::before { content: "\\2715"; }
 section[data-testid="stSidebar"] div[data-testid="stExpander"] details {
     background: transparent;
@@ -199,6 +204,7 @@ div[data-testid="stHeading"] h1 {
     font-weight: 600 !important;
     letter-spacing: 0;
     padding: 0;
+    color: var(--cyan) !important;
 }
 .header-spacer { height: 2.9rem; }
 
@@ -206,6 +212,7 @@ div[data-testid="stHeading"] h1 {
 div[data-testid="stForm"] {
     background: var(--card-bg);
     border: 1px solid var(--card-border);
+    border-left: 4px solid var(--purple);
     border-radius: 14px;
     padding: 0.9rem 1rem;
 }
@@ -216,11 +223,12 @@ div[data-testid="stForm"] textarea {
     line-height: 1.5;
 }
 div[data-testid="stForm"] div[data-testid="stTextAreaRootElement"] {
-    background: transparent;
-    border: 1px solid transparent;
+    background: rgba(41, 45, 58, 0.55);
+    border: 1px solid var(--card-border);
+    border-radius: 8px;
 }
 div[data-testid="stForm"] div[data-testid="stTextAreaRootElement"]:focus-within {
-    border-color: rgba(37, 99, 255, 0.6);
+    border-color: var(--purple);
 }
 div[data-testid="stFormSubmitButton"] button {
     width: 100%;
@@ -231,15 +239,15 @@ div[data-testid="stFormSubmitButton"] button {
     padding: 0.7rem 1rem;
     border-radius: 10px;
     white-space: nowrap;
-    box-shadow: 0 0 18px rgba(37, 99, 255, 0.45);
+    box-shadow: 0 0 18px rgba(0, 112, 248, 0.45);
 }
 div[data-testid="stFormSubmitButton"] button p { white-space: nowrap; overflow: visible; }
 
 /* Result banner */
 .st-key-banner_complete {
-    border: 1px solid #14532d;
+    border: 1px solid rgba(1, 169, 130, 0.65);
     border-radius: 10px;
-    background: linear-gradient(90deg, rgba(34, 197, 94, 0.10), rgba(34, 197, 94, 0.03));
+    background: linear-gradient(90deg, rgba(1, 169, 130, 0.14), rgba(1, 169, 130, 0.03));
     padding: 0.45rem 0.9rem;
 }
 .st-key-banner_complete div[data-testid="stHorizontalBlock"] { align-items: center; }
@@ -253,9 +261,9 @@ div[data-testid="stFormSubmitButton"] button p { white-space: nowrap; overflow: 
     font-weight: 600;
     margin-left: 0.4rem;
 }
-.pill-high, .pill-medium { background: #15803d; color: #fff; }
-.pill-low { background: #b45309; color: #fff; }
-.pill-insufficient { background: #b91c1c; color: #fff; }
+.pill-high, .pill-medium { background: var(--green); color: #fff; }
+.pill-low { background: var(--warning); color: #fff; }
+.pill-insufficient { background: var(--error); color: #fff; }
 
 /* Report cards */
 div[class*="st-key-card_"], div[class*="st-key-banner_"] {
